@@ -46,3 +46,16 @@ extern "C" VitoxCompatReport vitox_compat_report() {
         kernel32_export("AddVectoredExceptionHandler") != nullptr,
         kernel32_export("RemoveVectoredExceptionHandler") != nullptr };
 }
+
+// 0.3.0.8: true when every page of [p, p + n) is committed and readable (VirtualQuery; no exception)
+bool vitox_host_readable(const void *p, size_t n) {
+    const uint8_t *a = static_cast<const uint8_t *>(p);
+    const uint8_t *end = a + n;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(a, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || mbi.Protect == 0)
+            return false;
+        a = static_cast<const uint8_t *>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}

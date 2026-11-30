@@ -36,6 +36,7 @@ namespace {
 std::mutex g_lm;
 std::wstring g_ldir;
 bool g_show_homebrew = true;
+bool g_ui_sounds = true; // 0.3.0.0
 std::wstring g_install_folder; // 0.1.1.0: "" = the whole drive
 
 std::string utf8(const std::wstring &w) {
@@ -75,6 +76,7 @@ void library_save_locked() {
         return;
     std::ofstream f(g_ldir + L"\\vitox-library.txt", std::ios::trunc | std::ios::binary);
     f << "# Vitox library settings (launcher Settings > Library)\nshow_homebrew=" << (g_show_homebrew ? 1 : 0) << "\n";
+    f << "# launcher UI sounds (Settings > Library)" << char(10) << "ui_sounds=" << (g_ui_sounds ? 1 : 0) << char(10);
     f << "# USB install folder: empty = the whole drive, else a folder from the drive's root (\\ = the root)\ninstall_folder="
       << utf8(g_install_folder) << "\n";
 }
@@ -90,11 +92,23 @@ void library_load(const std::wstring &local_state) {
             line.pop_back();
         if (line == "show_homebrew=0" || line == "show_homebrew=1")
             g_show_homebrew = line.back() == '1', found = true;
+        else if (line == "ui_sounds=0" || line == "ui_sounds=1")
+            g_ui_sounds = line.back() == '1';
         else if (line.rfind("install_folder=", 0) == 0)
             g_install_folder = normalize_folder(from_utf8(line.substr(15)));
     }
     log_line(Log::Lifecycle, "vitox library: show homebrew %s%s | USB install folder %s", g_show_homebrew ? "ON" : "OFF", found ? "" : " [default]",
         g_install_folder.empty() ? "(whole drive)" : utf8(g_install_folder).c_str());
+}
+
+bool library_ui_sounds() {
+    std::lock_guard<std::mutex> lock(g_lm);
+    return g_ui_sounds;
+}
+void library_set_ui_sounds(bool on) {
+    std::lock_guard<std::mutex> lock(g_lm);
+    g_ui_sounds = on;
+    library_save_locked();
 }
 
 std::wstring library_install_folder() {

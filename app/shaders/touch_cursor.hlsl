@@ -9,7 +9,9 @@ cbuffer Cursor : register(b0) {
     float press;    // 0..1, eased
     float appear;   // 0..1, eased fade/scale-in
     float ripple;   // 0..1 while the press ripple runs, otherwise >= 1
+    float orange;   // 0.3.0.11: 1 = Konami-code orange theme (ui_theme.hlsli)
 };
+#include "ui_theme.hlsli"
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -31,9 +33,9 @@ float disc(float d, float r) { return saturate(r - d + 0.5); }
 float4 over(float4 dst, float3 rgb, float a) { return float4(rgb * a, a) + dst * (1.0 - a); }
 
 float4 ps_main(VsOut i) : SV_Target {
-    const float3 violet = float3(0.545, 0.361, 0.965);   // #8B5CF6
-    const float3 lilac = float3(0.769, 0.710, 0.992);    // #C4B5FD
-    const float3 deep = float3(0.427, 0.157, 0.851);     // #6D28D9
+    const float3 violet = vitox_theme(float3(0.545, 0.361, 0.965), orange);   // #8B5CF6
+    const float3 lilac = vitox_theme(float3(0.769, 0.710, 0.992), orange);    // #C4B5FD
+    const float3 deep = vitox_theme(float3(0.427, 0.157, 0.851), orange);     // #6D28D9
     const float2 v = i.px - center;
     const float d = length(v);
     const float r = radius * lerp(0.82, 1.0, appear) * lerp(1.0, 0.86, press);
@@ -43,7 +45,7 @@ float4 ps_main(VsOut i) : SV_Target {
     const float g = exp(-((d - r) * (d - r)) / (2.0 * 7.0 * 7.0));
     c = over(c, violet, g * lerp(0.28, 0.5, press));
     // contrast halo just outside the ring, so the cursor reads on bright scenes too
-    c = over(c, float3(0.04, 0.02, 0.08), band(d, r + 2.6, 2.2) * 0.45);
+    c = over(c, vitox_theme(float3(0.04, 0.02, 0.08), orange), band(d, r + 2.6, 2.2) * 0.45);
     // fill
     c = over(c, lerp(violet, deep, 0.35), disc(d, r) * lerp(0.14, 0.38, press));
     // ring: lilac at the top fading to violet at the bottom, plus a faint inner highlight

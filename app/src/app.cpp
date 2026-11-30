@@ -2,6 +2,7 @@
 // D3D11 + Direct2D status screen on the CoreWindow.
 #include "common.h"
 #include "launcher_ui.h" // 0.0.25.0: the Vitox launcher (library + settings)
+#include "ds4_bridge.h"  // 0.3.1.0: the DS4 bridge (started here when its setting is on)
 #include "library_install.h" // 0.0.29.0: Settings > Library (show homebrew)
 #include "game_config.h"     // 0.0.30.0: per-game settings (game menu)
 
@@ -20,6 +21,8 @@
 #include <fstream>
 #include <sstream>
 
+#include <atomic>
+#include <thread>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.ApplicationModel.Activation.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
@@ -438,6 +441,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         graphics_load(local_state_);
         // 0.0.28.0: the performance statistics overlay (Settings page + R3 menu share it)
         stats_load(local_state_);
+        ds4::load(local_state_); // 0.3.1.0: Settings > DS4 Bridge
         // 0.0.29.0: Settings > Library (homebrew shown or hidden in the library)
         library_load(local_state_);
         game_config_load(local_state_); // 0.0.30.0
@@ -519,7 +523,8 @@ private:
             std::ifstream f(last_path);
             std::getline(f, preselect);
         }
-        if (preselect.empty())
+        // 0.3.2.2 (test harness): a scripted start selects the app= of vitox-launch.txt, not the last played game
+        if (preselect.empty() || (base.ui_script[0] && base.app[0]))
             preselect = base.app;
         std::wstring toast = graphics_notice(); // the crash guard reverted the multiplier: say so once at the start
         LauncherHost host;
@@ -571,14 +576,44 @@ private:
             // 0.0.30.0: the game's own settings (game menu) for this session; the global ones stay saved as they are
             const GameConfig gc = game_config(c.app.title_id);
             graphics_session_override(gc.resolution, gc.async, gc.prewarm);
+            vitox_launcher_set_frame_rate_60(game_fps60(c.app.title_id, gc)); // 0.2.0.46: the game menu's Frame Rate
+            vitox_launcher_set_gpu_readback(gc.readback == 1); // 0.3.2.4 (option 3, experimental): vitox-games.txt gpu_readback=on
             stats_session_override(gc.stats);
             graphics_session_begin();
+            // 0.3.3.25 safety net: if Return to Launcher was confirmed and the session still has not ended 15 s later (a
+            // shutdown stuck on a guest or GPU thread), restart Vitox so the user lands back in the library instead of a hang
+            std::atomic<bool> session_done{ false };
+            std::thread quit_watchdog([&session_done] {
+                std::chrono::steady_clock::time_point since{};
+                while (!session_done.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    if (!overlay_quit_pending()) {
+                        since = {};
+                        continue;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (since == std::chrono::steady_clock::time_point{})
+                        since = now;
+                    if (now - since > std::chrono::seconds(15)) {
+                        log_line(Log::Lifecycle, "launcher: Return to Launcher still running after 15 s -> restarting Vitox (shutdown watchdog)");
+                        log_checkpoint("m9a4 cp app: shutdown watchdog restart");
+                        try {
+                            winrt::Windows::ApplicationModel::Core::CoreApplication::RequestRestartAsync(L"");
+                        } catch (...) {
+                        }
+                        std::this_thread::sleep_for(std::chrono::seconds(3));
+                        TerminateProcess(GetCurrentProcess(), 0); // restart refused or still pending: at least do not hang
+                    }
+                }
+            });
             run_probe("M8A", [&] {
                 result = probe_m8a_with(winrt::get_unknown(window), 1920, 1080, [] {
                     CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
                 }, local_state_, &cfg, &quit);
                 set_status(&Status::m6c, result);
             });
+            session_done = true;
+            quit_watchdog.join();
             graphics_session_end();
             stats_session_override(-1);
             if (quit)

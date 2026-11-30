@@ -38,6 +38,10 @@ void save_locked() {
             f << "pipeline_prewarm=" << c.prewarm << "\n";
         if (c.stats >= 0)
             f << "stats_overlay=" << (c.stats == 0 ? "off" : c.stats == 1 ? "fps" : "full") << "\n";
+        if (c.fps60 >= 0)
+            f << "frame_rate=" << (c.fps60 ? "60" : "game") << "\n"; // 0.2.0.46; 0.3.0.9: "game" overrides a 60 FPS default
+        if (c.readback >= 0)
+            f << "gpu_readback=" << (c.readback ? "on" : "off") << "\n"; // 0.3.2.4 (option 3, experimental)
     }
 }
 } // namespace
@@ -71,6 +75,10 @@ void game_config_load(const std::wstring &local_state) {
             c.prewarm = v == "1";
         } else if (k == "stats_overlay") {
             c.stats = v == "off" ? 0 : v == "fps" ? 1 : v == "full" ? 2 : -1;
+        } else if (k == "frame_rate") {
+            c.fps60 = v == "60" ? 1 : v == "game" ? 0 : -1; // 0.2.0.46
+        } else if (k == "gpu_readback") {
+            c.readback = v == "on" ? 1 : v == "off" ? 0 : -1; // 0.3.2.4 (option 3, experimental; no menu row yet)
         }
     }
     log_line(Log::Lifecycle, "vitox games: %u title(s) with their own settings", static_cast<unsigned>(g_games.size()));
@@ -84,11 +92,29 @@ GameConfig game_config(const std::string &title_id) {
 
 void game_config_set(const std::string &title_id, const GameConfig &c) {
     std::lock_guard<std::mutex> lock(g_m);
-    if (c.is_global())
+    GameConfig n = c;
+    if (n.fps60 >= 0 && (n.fps60 != 0) == game_fps60_default(title_id))
+        n.fps60 = -1; // 0.3.0.9: same as the title default
+    const GameConfig &cc = n;
+    if (cc.is_global())
         g_games.erase(title_id);
     else
-        g_games[title_id] = c;
+        g_games[title_id] = cc;
     save_locked();
+}
+
+bool game_fps60_default(const std::string &title_id) {
+    // FNV-1a of the title IDs (no title IDs in the binary): Persona 4 / 3 / 5 Dancing (US) - checked at 60 FPS on 2026-11-15:
+    // songs follow real time; only menu key repeat and the title idle timer count frames
+    // 0.3.0.10: user did not like 60 FPS on the Persona dancing games -> no title defaults to it any more (list empty)
+    static const uint32_t k[] = { 0u };
+    uint32_t h = 0x811C9DC5u;
+    for (const unsigned char ch : title_id)
+        h = (h ^ ch) * 0x01000193u;
+    for (const uint32_t x : k)
+        if (x && x == h)
+            return true;
+    return false;
 }
 
 void game_config_remove(const std::string &title_id) {

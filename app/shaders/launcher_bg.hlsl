@@ -13,8 +13,10 @@ cbuffer Bg : register(b0) {
     float4 card;     // halo rect in pixels: x0 y0 x1 y1 (zero size = none)
     float radius;    // halo rect corner radius, pixels
     float fade;      // 0..1 overall brightness (launch / return transitions)
-    float2 pad_;
+    float orange;    // 0.3.0.11: 1 = Konami-code orange theme (ui_theme.hlsli)
+    float pad_;
 };
+#include "ui_theme.hlsli"
 
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
     const float2 uv = float2((id << 1) & 2, id & 2);
@@ -139,5 +141,6 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     // vignette + the transition fade
     col *= 1.0 - 0.42 * pow(saturate(length(q * float2(0.85, 1.1))), 2.2);
     col *= fade;
+    col = vitox_theme(saturate(col), orange); // 0.3.0.11
     return float4(col, 1.0);
 }

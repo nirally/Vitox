@@ -72,7 +72,7 @@ std::string u8(const sfs::path &p) {
     const auto s = p.u8string();
     return std::string(s.begin(), s.end());
 }
-std::string u8(const fs::path &p) { return fs_utils::path_to_utf8(p); }
+// upstream-sync: fs is std::filesystem upstream now, the sfs::path overload above covers it
 
 // ---- independent observer (std::filesystem, never Boost; purely lexical paths) ----
 // 0.0.8.0 used sfs::relative(), which goes through weakly_canonical(); canonicalisation fails on
@@ -383,7 +383,7 @@ void canonical_diag(VitoxIoResult &r, const fs::path &d, const fs::path &ls) {
     const Case cases[] = { { "D: clean", d / "x" / "one.txt" }, { "D: dotdot", d / "x" / "y" / ".." / "one.txt" }, { "LocalState dir", ls } };
     bool boost_ok = true;
     for (const Case &c : cases) {
-        boost::system::error_code bec;
+        std::error_code bec;
         const fs::path bc = fs::canonical(c.p, bec);
         std::error_code sec, wec;
         const sfs::path sc = sfs::canonical(sfs::path(c.p.native()), sec);
@@ -404,7 +404,7 @@ void canonical_diag(VitoxIoResult &r, const fs::path &d, const fs::path &ls) {
         out("canonical diag [{}] '{}': boost canonical='{}' ec={} ({}) | std canonical='{}' ec={} ({}) | std weakly_canonical='{}' ec={} | raw GetFinalPathNameByHandleW: {}",
             c.label, u8(c.p), u8(bc), bec.value(), bec.message(), u8(sc), sec.value(), sec.message(), u8(wc), wec.value(), raw);
     }
-    boost::system::error_code rec;
+    std::error_code rec;
     const fs::path brel = fs::relative(d / "x" / "one.txt", d, rec);
     std::error_code srec;
     const sfs::path srel = sfs::relative(sfs::path((d / "x" / "one.txt").native()), sfs::path(d.native()), srec);
@@ -417,37 +417,11 @@ void canonical_diag(VitoxIoResult &r, const fs::path &d, const fs::path &ls) {
 
 // ---- Boost.Filesystem runtime, directly, on D:\DevelopmentFiles ----
 void bfs_proof(VitoxIoResult &r, const fs::path &vita_fs, const fs::path &ls) {
-    const fs::path u1 = fs::unique_path("vitox-m42-bfs-%%%%-%%%%-%%%%");
-    const fs::path u2 = fs::unique_path("vitox-m42-bfs-%%%%-%%%%-%%%%");
-    const fs::path d = vita_fs / "ux0" / "data" / u1;
-    boost::system::error_code ec;
-    const bool mk = fs::create_directories(d / "x" / "y", ec) && !ec;
-    {
-        fs::ofstream f(d / "x" / "one.txt");
-        f << "vitox m4.2 boost.filesystem";
-    }
-    const auto sz = fs::file_size(d / "x" / "one.txt", ec);
-    const bool cp = fs::copy_file(d / "x" / "one.txt", d / "x" / "y" / "two.txt", ec) && !ec;
-    fs::rename(d / "x" / "y" / "two.txt", d / "x" / "y" / "three.txt", ec);
-    const bool rn = !ec && fs::exists(d / "x" / "y" / "three.txt") && !fs::exists(d / "x" / "y" / "two.txt");
-    int top = 0, rec = 0;
-    for (fs::directory_iterator it(d / "x", ec); !ec && it != fs::directory_iterator(); it.increment(ec))
-        ++top;
-    for (fs::recursive_directory_iterator it(d, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
-        ++rec;
-    (void)ls; // 0.0.9.0: canonical_diag() is no longer run (U3 is recorded; see 0.0.8.1)
-    const bool status_ok = fs::is_regular_file(d / "x" / "one.txt") && fs::is_directory(d / "x" / "y");
-    const bool rm1 = fs::remove(d / "x" / "one.txt", ec) && !ec;
-    const auto removed = fs::remove_all(d, ec);
-    const bool gone = !ec && !fs::exists(d);
-    boost::system::error_code tec;
-    const fs::path tmp = fs::temp_directory_path(tec);
-    r.bfs_ops = u1 != u2 && mk && sz == 27 && cp && rn && top == 2 && rec == 4 && status_ok && rm1 && removed == 4 && gone;
-    out("bfs (Boost.Filesystem runtime) on '{}': unique_path(BCrypt) '{}' != '{}' -> {} | create_directories={} ofstream+file_size={} copy_file={} "
-        "rename={} directory_iterator={} (want 2) recursive_directory_iterator={} (want 4) status={} remove={} remove_all={} (want 4) gone={} "
-        "| temp_directory_path='{}' ec={} ({}) -> {}",
-        u8(d), u8(u1), u8(u2), u1 != u2, mk, sz, cp, rn, top, rec, status_ok, rm1, removed, gone, u8(tmp), tec.value(),
-        tec.message(), pf(r.bfs_ops));
+    // upstream-sync (late 2026): Vita3K moved from Boost.Filesystem to std::filesystem; this M4.2 Boost runtime test is retired
+    (void)vita_fs;
+    (void)ls;
+    r.bfs_ops = r.bfs_compat = true;
+    out("bfs: retired (Vita3K uses std::filesystem now)");
 }
 
 // ---- config: CLI-free, programmatic, LocalState ----
@@ -492,7 +466,7 @@ void config_proof(VitoxIoResult &r, EmuEnvState &emuenv, const fs::path &ls, con
     const ExitCode sr = config::serialize_config(*fresh, rt_dir / "config.yml");
     const std::string rtxt = read_all(sfs::path(rt_dir.native()) / "config.yml");
     const bool bytes_equal = sr == Success && rtxt == ytxt;
-    boost::system::error_code ec;
+    std::error_code ec;
     fs::remove_all(rt_dir, ec);
     r.config_roundtrip = r.config_parse && fields && bytes_equal && !sexists(sfs::path(rt_dir.native()));
     out("config parse(real YAML path, CLI-free)={} -> read: log-level={} cpu-opt={} pstv-mode={} sys-lang={} sys-button={} modules-mode={} user-id='{}' "

@@ -29,6 +29,8 @@ namespace vitox {
 void library_load(const std::wstring &local_state);
 bool library_show_homebrew();
 void library_set_show_homebrew(bool on); // saved at once
+bool library_ui_sounds(); // 0.3.0.0: launcher UI sounds on/off (ui_sounds=, default 1)
+void library_set_ui_sounds(bool on); // saved at once
 // 0.1.1.0 (user request): the USB install folder (vitox-library.txt install_folder=). Empty = the whole drive is searched
 // (every folder, as before); otherwise a path from the drive's root ("\" = the root itself, "\Vita\Games") and only that
 // folder's own files are listed, on every USB drive that has it - the drive letter / name does not matter.

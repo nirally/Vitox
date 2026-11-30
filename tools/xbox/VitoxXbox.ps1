@@ -46,7 +46,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('selftest', 'status', 'trust', 'discover', 'prepare', 'launch', 'collect', 'stop', 'homebrew-list', 'homebrew-push', 'homebrew-select', 'firmware-push', 'app-push', 'license-push', 'data-backup', 'screenshot', 'uninstall')]
+    [ValidateSet('selftest', 'status', 'trust', 'discover', 'prepare', 'launch', 'collect', 'stop', 'homebrew-list', 'homebrew-push', 'homebrew-select', 'firmware-push', 'app-push', 'license-push', 'data-backup', 'screenshot', 'uninstall', 'tap', 'texdiag', 'texdump-get', 'app-tree', 'app-get')]
     [string]$Command,
     [string]$Config = (Join-Path $PSScriptRoot 'vitox-xbox.config.json'),
     [string]$Package,
@@ -88,12 +88,17 @@ param(
     [string]$LleModules,
     [string]$TitleId,
     [string]$License,
-    [switch]$LicensedLoad
+    [switch]$LicensedLoad,
+    [ValidateRange(0, 40000)] [int]$TapX = -1, # 0.1.37: >= 1000 = live controller press (bits = TapX - 1000, TapY = hold ms; launcher 0.3.0.7) # 0.1.35 (DIAGNOSTIC): tap = one live touch at Vita pixel (TapX, TapY) via homebrewitox-tap.txt (launcher 0.2.0.2)
+    [ValidateRange(0, 10000)] [int]$TapY = -1,
+    [ValidateRange(0, 99)] [int]$TexDiag = -1, # 0.1.35 (DIAGNOSTIC): texdiag = homebrewitox-texdiag.txt texture cache mode for the next session (launcher 0.2.0.2)
+    [double]$TexRes = 0, # 0.1.36 (TEST): texdiag -TexRes 2 = internal resolution override for the next session (launcher 0.2.0.32)
+    [int]$TexFps = 0 # 0.1.37 (TEST): texdiag -TexRes 2 -TexFps 60 = FPS hack for the next session (launcher 0.2.0.41)
 )
 
 Set-StrictMode -Version 1.0  # console JSON has optional fields; v2+ throws on absent properties
 $ErrorActionPreference = 'Stop'
-$script:HarnessVersion = '0.1.34' # 0.1.34: process match accepts Vitox.exe (0.1.1.12 file rename) and VitoxM1Probe.exe
+$script:HarnessVersion = '0.1.35' # 0.1.35: tap command (live touch via homebrewitox-tap.txt). 0.1.34: 0.1.34: process match accepts Vitox.exe (0.1.1.12 file rename) and VitoxM1Probe.exe
 $script:DryRun = [bool]$DryRun
 $script:StateDir = Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($Config))) 'state'
 $script:RunDir = $null
@@ -1338,6 +1343,35 @@ function Invoke-DataBackup {
     if ($bad) { exit 2 }
 }
 
+# 0.1.38 (read-only): file sizes of one staged app (-TitleId), no download
+# 0.1.38 (read-only): download one staged app file (-TitleId, -Folder = path inside the app, e.g. data.farc) to XBOX-RUNS\appget
+function Invoke-AppGet {
+    $cfg = Get-HarnessConfig
+    if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
+    if (-not $TitleId -or -not $Folder) { Fail 'app-get needs -TitleId and -Folder <file inside the app>' }
+    Connect-Console $cfg 1800 # large files: 30 min
+    $rel = $Folder -replace '/', '\'
+    $dir = "$($script:AppStagingRoot)\$TitleId"
+    $sub = Split-Path -Parent $rel
+    if ($sub) { $dir = "$dir\$sub" }
+    $outDir = Join-Path $PSScriptRoot '..\..\XBOX-RUNS\appget'
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $out = Join-Path (Resolve-Path $outDir) ("{0}_{1}" -f $TitleId, (Split-Path -Leaf $rel))
+    $r = Invoke-Wdp -Method GET -Path '/api/filesystem/apps/file' -Query ([ordered]@{ knownfolderid = 'DevelopmentFiles'; filename = (Split-Path -Leaf $rel); path = $dir }) -OutFile $out -AllowFailure
+    Write-Host "AppGet      : $dir\$(Split-Path -Leaf $rel) -> HTTP $($r.Status) -> $out ($((Get-Item $out -ErrorAction SilentlyContinue).Length) B)"
+}
+
+function Invoke-AppTree {
+    $cfg = Get-HarnessConfig
+    if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
+    if (-not $TitleId) { Fail 'app-tree needs -TitleId' }
+    Connect-Console $cfg
+    $t = Get-RemoteTree "$($script:AppStagingRoot)\$TitleId"
+    $sum = 0
+    foreach ($k in @($t.Keys | Sort-Object)) { $sum += [int64]$t[$k].FileSize; Write-Host ("  {0,12} B  {1}" -f $t[$k].FileSize, $k) }
+    Write-Host "app-staging\$TitleId : $($t.Count) file(s), $sum B"
+}
+
 function Invoke-HomebrewList {
     $cfg = Get-HarnessConfig
     if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
@@ -2322,6 +2356,63 @@ function Invoke-Selftest {
     exit 0  # child processes in the tests leave a non-zero $LASTEXITCODE behind on purpose
 }
 
+# 0.1.35 (DIAGNOSTIC, autonomous test runs): one live touch in the running game. Writes homebrewitox-tap.txt
+# "<seq> <x> <y>" (Vita pixels); the launcher (0.2.0.2+) polls it every 250 ms and taps once per new seq.
+function Invoke-Tap {
+    $cfg = Get-HarnessConfig
+    if ($TapX -lt 0 -or $TapY -lt 0) { Fail 'tap needs -TapX 0..959 and -TapY 0..543' }
+    if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
+    Connect-Console $cfg
+    $stage = Join-Path ([IO.Path]::GetTempPath()) "vitox-tap-$PID"
+    New-Item -ItemType Directory -Force $stage | Out-Null
+    $f = Join-Path $stage 'vitox-tap.txt'
+    $seq = [DateTime]::UtcNow.Ticks
+    [IO.File]::WriteAllText($f, "$seq $TapX $TapY`n", [Text.UTF8Encoding]::new($false))
+    try { $r = Send-DevFile $script:HomebrewRoot $f 'vitox-tap.txt' } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "Tap         : vita ($TapX, $TapY) seq $seq -> HTTP $($r.Status)"
+}
+
+# 0.1.35 (DIAGNOSTIC): the texture cache experiment mode the next game session reads (0 = upstream)
+function Invoke-TexDiag {
+    $cfg = Get-HarnessConfig
+    if ($TexDiag -lt 0) { Fail 'texdiag needs -TexDiag 0..99' }
+    if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
+    Connect-Console $cfg
+    $stage = Join-Path ([IO.Path]::GetTempPath()) "vitox-texdiag-$PID"
+    New-Item -ItemType Directory -Force $stage | Out-Null
+    $f = Join-Path $stage 'vitox-texdiag.txt'
+    $line = if ($TexRes -ge 1) { "$TexDiag $([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.0}', $TexRes))" } else { "$TexDiag" }
+    if ($TexFps -eq 60) { if ($TexRes -lt 1) { $line = "$TexDiag 1.0" }; $line += ' 60' }
+    [IO.File]::WriteAllText($f, "$line`n", [Text.UTF8Encoding]::new($false))
+    try { $r = Send-DevFile $script:HomebrewRoot $f 'vitox-texdiag.txt' } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "TexDiag     : '$line' -> HTTP $($r.Status)"
+}
+
+# 0.1.35 (DIAGNOSTIC, READ-ONLY on the console): download LocalState	exdump.bin (texdiag mode 3) into -Run <dir>
+function Invoke-TexDumpGet {
+    $cfg = Get-HarnessConfig
+    if (-not $Run -or -not (Test-Path -LiteralPath $Run -PathType Container)) { Fail 'texdump-get needs -Run <existing dir>' }
+    if (-not $cfg.LocalStatePath) { Fail 'LocalStatePath unknown; run discover first' }
+    if (-not $cfg.PinnedCertSha256) { Fail 'console TLS certificate not pinned; run status + trust first' }
+    Connect-Console $cfg 600
+    $inst = Get-InstalledVitox $cfg
+    if (-not $inst.Count) { Fail 'Vitox not installed' }
+    $full = ($inst | Sort-Object { $_.Version.Major * 1e9 + $_.Version.Minor * 1e6 + $_.Version.Build * 1e3 + $_.Version.Revision } | Select-Object -Last 1).PackageFullName
+    # TEST: VITOX_LS_SUBDIR (folder under LocalState), VITOX_LS_LIST=1 (list it), VITOX_LS_FILE (file to fetch instead of texdump.bin)
+    $lsPath = if ($env:VITOX_LS_SUBDIR) { $cfg.LocalStatePath + '\' + $env:VITOX_LS_SUBDIR } else { $cfg.LocalStatePath }
+    if ($env:VITOX_LS_LIST) {
+        $lr = Invoke-Wdp -Method GET -Path '/api/filesystem/apps/files' -Query ([ordered]@{ knownfolderid = 'LocalAppData'; packagefullname = $full; path = $lsPath }) -AllowFailure
+        if ($lr.Json -and $lr.Json.Items) { foreach ($it in $lr.Json.Items) { Write-Host ("LS {0} {1}" -f $it.FileSize, $it.Name) } } else { Write-Host "LS HTTP $($lr.Status) $($lr.Body)" }
+        return
+    }
+    $fname = if ($env:VITOX_LS_FILE) { $env:VITOX_LS_FILE } else { 'texdump.bin' }
+    $q = [ordered]@{ knownfolderid = 'LocalAppData'; packagefullname = $full; filename = $fname; path = $lsPath }
+    $out = Join-Path $Run $fname
+    $r = Invoke-Wdp -Method GET -Path '/api/filesystem/apps/file' -Query $q -OutFile $out -AllowFailure
+    $len = if (Test-Path -LiteralPath $out) { (Get-Item -LiteralPath $out).Length } else { 0 }
+    Write-Host "TexDump     : HTTP $($r.Status) -> $out ($len B)"
+}
+
 switch ($Command) {
     'selftest' { Invoke-Selftest }
     'status' { Invoke-Status }
@@ -2340,4 +2431,9 @@ switch ($Command) {
     'data-backup' { Invoke-DataBackup }
     'screenshot' { Invoke-Screenshot }
     'uninstall' { Invoke-Uninstall }
+    'tap' { Invoke-Tap }
+    'texdiag' { Invoke-TexDiag }
+    'texdump-get' { Invoke-TexDumpGet }
+    'app-tree' { Invoke-AppTree }
+    'app-get' { Invoke-AppGet }
 }

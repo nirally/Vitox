@@ -22,11 +22,11 @@ struct SDL_Gamepad {
 
 namespace {
 std::atomic<const VitoxHostInput *> g_host{ nullptr };
-SDL_Gamepad g_pads[VITOX_HOST_PADS] = { { 0, -1 }, { 1, -1 }, { 2, -1 }, { 3, -1 } };
+SDL_Gamepad g_pads[VITOX_HOST_SLOTS] = { { 0, -1 }, { 1, -1 }, { 2, -1 }, { 3, -1 }, { 4, -1 } }; // 0.3.1.0: + the DS4 bridge slot
 
 bool read_slot(unsigned slot, VitoxPadReading &r) {
     const VitoxHostInput *h = g_host.load();
-    return h && slot < VITOX_HOST_PADS && h->read(slot, &r);
+    return h && slot < VITOX_HOST_SLOTS && h->read(slot, &r);
 }
 Sint16 to_axis(float v) {
     const float c = std::clamp(v, -1.0f, 1.0f);
@@ -36,8 +36,8 @@ Sint16 to_trigger(float v) {
     return static_cast<Sint16>(std::lround(std::clamp(v, 0.0f, 1.0f) * 32767.0f));
 }
 // sampled diagnostic: a line when a slot's buttons change, at most every 100 ms per slot
-std::atomic<uint32_t> g_last_buttons[VITOX_HOST_PADS];
-std::atomic<int64_t> g_last_log_ms[VITOX_HOST_PADS];
+std::atomic<uint32_t> g_last_buttons[VITOX_HOST_SLOTS];
+std::atomic<int64_t> g_last_log_ms[VITOX_HOST_SLOTS];
 void sample(unsigned slot, const VitoxPadReading &r) {
     if (g_last_buttons[slot].exchange(r.buttons) == r.buttons)
         return;
@@ -54,10 +54,10 @@ void vitox_set_host_input(const VitoxHostInput *host) { g_host = host; }
 const VitoxHostInput *vitox_host_input() { return g_host.load(); }
 
 SDL_JoystickID *SDL_GetGamepads(int *count) {
-    auto *ids = static_cast<SDL_JoystickID *>(std::calloc(VITOX_HOST_PADS + 1, sizeof(SDL_JoystickID)));
+    auto *ids = static_cast<SDL_JoystickID *>(std::calloc(VITOX_HOST_SLOTS + 1, sizeof(SDL_JoystickID)));
     int n = 0;
     VitoxPadReading r;
-    for (unsigned s = 0; ids && s < VITOX_HOST_PADS; ++s)
+    for (unsigned s = 0; ids && s < VITOX_HOST_SLOTS; ++s)
         if (read_slot(s, r))
             ids[n++] = s + 1;
     if (count)
@@ -68,7 +68,7 @@ void SDL_free(void *mem) { std::free(mem); }
 
 const char *SDL_GetGamepadNameForID(SDL_JoystickID id) {
     const VitoxHostInput *h = g_host.load();
-    return h && id >= 1 && id <= VITOX_HOST_PADS ? h->name(id - 1) : nullptr;
+    return h && id >= 1 && id <= VITOX_HOST_SLOTS ? h->name(id - 1) : nullptr;
 }
 SDL_GUID SDL_GetJoystickGUIDForID(SDL_JoystickID id) {
     SDL_GUID g{};
@@ -78,7 +78,7 @@ SDL_GUID SDL_GetJoystickGUIDForID(SDL_JoystickID id) {
     return g;
 }
 SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID id) {
-    if (id < 1 || id > VITOX_HOST_PADS)
+    if (id < 1 || id > VITOX_HOST_SLOTS)
         return nullptr;
     VitoxPadReading r;
     return read_slot(id - 1, r) ? &g_pads[id - 1] : nullptr;
@@ -95,9 +95,17 @@ bool SDL_SetGamepadPlayerIndex(SDL_Gamepad *g, int player) {
     g->player = player;
     return true;
 }
-SDL_GamepadType SDL_GetGamepadType(SDL_Gamepad *) { return SDL_GAMEPAD_TYPE_XBOXONE; }
-bool SDL_GamepadHasSensor(SDL_Gamepad *, SDL_SensorType) { return false; }           // no motion/sensor support
-bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *, SDL_SensorType, bool) { return false; }
+// 0.3.1.0: the DS4 bridge slot is a PS4 controller with a gyroscope and an accelerometer (fed by the core launcher through
+// Vita3K's own handle_motion_event); the Xbox pads have no sensors
+namespace {
+bool is_ds4(const SDL_Gamepad *g) {
+    const VitoxHostInput *h = g_host.load();
+    return g && g->slot == VITOX_HOST_DS4_SLOT && h && h->extra;
+}
+} // namespace
+SDL_GamepadType SDL_GetGamepadType(SDL_Gamepad *g) { return is_ds4(g) ? SDL_GAMEPAD_TYPE_PS4 : SDL_GAMEPAD_TYPE_XBOXONE; }
+bool SDL_GamepadHasSensor(SDL_Gamepad *g, SDL_SensorType t) { return is_ds4(g) && (t == SDL_SENSOR_GYRO || t == SDL_SENSOR_ACCEL); }
+bool SDL_SetGamepadSensorEnabled(SDL_Gamepad *g, SDL_SensorType t, bool) { return SDL_GamepadHasSensor(g, t); }
 SDL_PropertiesID SDL_GetGamepadProperties(SDL_Gamepad *) { return 0; }
 bool SDL_GetBooleanProperty(SDL_PropertiesID, const char *, bool default_value) { return default_value; } // no LED capability
 bool SDL_SetGamepadLED(SDL_Gamepad *, Uint8, Uint8, Uint8) { return false; }

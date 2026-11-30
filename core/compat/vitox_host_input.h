@@ -6,6 +6,10 @@
 #include <cstdint>
 
 #define VITOX_HOST_PADS 4
+// 0.3.1.0 DS4 bridge (docs/ds4-bridge-protocol.md): one more slot after the Windows.Gaming.Input pads, a DualShock 4
+// that a network bridge forwards. It has motion sensors and a touchpad (VitoxHostInput::extra).
+#define VITOX_HOST_DS4_SLOT 4
+#define VITOX_HOST_SLOTS 5
 
 struct VitoxPadReading {
     // bit (1u << SDL_GamepadButton): SOUTH=A EAST=B WEST=X NORTH=Y BACK=View START=Menu LEFT/RIGHT_STICK, LEFT/RIGHT_SHOULDER,
@@ -41,12 +45,28 @@ struct VitoxOverlayTick {
     float press_s; // seconds since the last A press on an item, < 0 = none
 };
 
+// 0.3.1.0: the DS4 slot's touchpad and motion, already in the units the SDL3 gamepad events use
+struct VitoxPadTouch {
+    bool down;
+    uint8_t id;   // the controller's finger tracking id (a new id = a new touch)
+    float x, y;   // 0..1 over the touchpad, +y = down
+};
+struct VitoxPadExtra {
+    uint32_t caps;       // bit 0 = motion, bit 1 = touchpad
+    float gyro[3];       // rad/s, SDL gamepad frame (+X right, +Y up out of the face, +Z toward the player)
+    float accel[3];      // m/s^2, same frame, gravity included (flat and still: 0, +9.81, 0)
+    uint64_t sensor_us;  // timestamp of this motion sample (monotonic microseconds); a new value = a new sample
+    VitoxPadTouch touch[2];
+    bool rear;           // the touches go to the REAR panel (the user holds the rear-touch button)
+};
+
 struct VitoxHostInput {
     bool (*read)(unsigned slot, VitoxPadReading *out); // false: no pad in this slot (slot < VITOX_HOST_PADS)
     const char *(*name)(unsigned slot);
     uint32_t (*generation)(); // changes on every add/remove: the launcher then calls Vita3K's refresh_controllers
     void (*touch_cursor)(VitoxTouchCursor *out); // advances the cursor to now, then reports it (0.0.24.54)
     void (*overlay)(VitoxOverlayTick *out);      // 0.0.25.0: advances the quick menu to now, then reports it (may be null)
+    bool (*extra)(unsigned slot, VitoxPadExtra *out); // 0.3.1.0: touchpad + motion of a slot; false = none (may be null)
 };
 
 void vitox_set_host_input(const VitoxHostInput *host); // nullptr = no pads

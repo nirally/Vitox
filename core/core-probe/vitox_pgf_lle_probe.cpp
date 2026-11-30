@@ -118,7 +118,7 @@ extern "C" VitoxPgfLleResult vitox_pgf_lle_probe_run(const VitoxCoreHost *host, 
     out("m8c.2 modules policy: MANUAL lle-modules=[libpgf] -> is_lle_module PGF={} HTTP={} NET={} libpvf={} -> {}", pgf_lle, http_lle, net_lle, pvf_lle,
         r.policy ? "PASS" : "FAIL");
     bool ok = r.decrypt && r.policy && init(emuenv->mem, false);
-    const auto call_import = [emuenv](CPUState &cpu, uint32_t nid, SceUID thread_id) { ::call_import(*emuenv, cpu, nid, thread_id); };
+    const auto call_import = [emuenv](CPUState &cpu, uint32_t nid, SceUID thread_id) { return ::call_import(*emuenv, cpu, nid, thread_id); };
     ok = ok && emuenv->kernel.init(emuenv->mem, call_import, emuenv->cfg.current_config.cpu_opt);
     init_exported_vars(*emuenv);
     vitox_init_selected_libraries(*emuenv);
@@ -143,8 +143,7 @@ extern "C" VitoxPgfLleResult vitox_pgf_lle_probe_run(const VitoxCoreHost *host, 
     for (const auto &[uid, mod] : emuenv->kernel.loaded_modules)
         out("m8c.2 loaded module uid {}: '{}' path '{}' start_entry 0x{:08X} segments[0] 0x{:08X} {} B", uid, mod->info.module_name, mod->info.path,
             mod->info.start_entry.address(), mod->info.segments[0].vaddr.address(), mod->info.segments[0].memsz);
-    for (const auto &[id, uids] : emuenv->kernel.loaded_sysmodules)
-        out("m8c.2 loaded sysmodule id 0x{:X} -> {} module(s)", static_cast<int>(id), uids.size());
+    out("m8c.2 HTTP sysmodule loaded: {}", is_sys_module_loaded(*emuenv, SCE_SYSMODULE_HTTP)); // upstream-sync: sysmodules are counted slots now
     std::map<uint32_t, unsigned> per_lib;
     for (const auto &[nid, b] : emuenv->kernel.func_binding_infos) {
         if (bound_before.contains({ nid, b.entry_address }))
@@ -181,9 +180,9 @@ extern "C" VitoxPgfLleResult vitox_pgf_lle_probe_run(const VitoxCoreHost *host, 
     bool http_loaded = false;
     for (const auto &[uid, mod] : emuenv->kernel.loaded_modules)
         http_loaded |= std::string(mod->info.path).find("libhttp") != std::string::npos;
-    r.no_network = !net_call && !http_loaded && g_net_lines == 0 && !emuenv->kernel.loaded_sysmodules.contains(SCE_SYSMODULE_HTTP);
+    r.no_network = !net_call && !http_loaded && g_net_lines == 0 && !is_sys_module_loaded(*emuenv, SCE_SYSMODULE_HTTP);
     out("m8c.2 network guard: libhttp loaded={} SceHttp/SceNet calls={} network module log lines={} HTTP sysmodule={} -> {}", http_loaded, net_call, g_net_lines.load(),
-        emuenv->kernel.loaded_sysmodules.contains(SCE_SYSMODULE_HTTP), r.no_network ? "PASS" : "FAIL");
+        is_sys_module_loaded(*emuenv, SCE_SYSMODULE_HTTP), r.no_network ? "PASS" : "FAIL");
 
     // 6. cleanup (Vita3K order) and staging check
     {

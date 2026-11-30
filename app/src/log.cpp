@@ -137,11 +137,21 @@ void on_purecall() { crash_event("pure virtual call"); }
 } // namespace
 
 bool log_open(const std::wstring &dir) {
+    // 0.2.0.20: a texture dump (texdiag mode 3 DIAGNOSTIC, up to 200 MB) never outlives its session
+    DeleteFileW((dir + L"\\texdump.bin").c_str());
     QueryPerformanceFrequency(&g_qpf);
     QueryPerformanceCounter(&g_qpc0);
     bool ok = true;
     for (int i = 0; i < static_cast<int>(Log::Count); ++i) {
         const std::wstring path = dir + L"\\" + k_names[i];
+        // 0.2.0.11: rotate a log over 64 MB to <name>.old (replacing the previous .old) - core_log.txt had grown past
+        // 200 MB, collects were cut short and LocalState kept growing
+        // 0.2.0.20: the previous .old is dropped first (LocalState ran full on the console: core logging stopped mid-session)
+        DeleteFileW((path + L".old").c_str());
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)
+            && ((static_cast<unsigned long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow) > (64ull << 20))
+            MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
         g_files[i] = _wfsopen(path.c_str(), L"ab", _SH_DENYNO);
         if (!g_files[i])
             ok = false;

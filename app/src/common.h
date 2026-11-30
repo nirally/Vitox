@@ -155,6 +155,7 @@ void graphics_set_pipeline_prewarm(bool on);
 enum class StatsMode : int { FpsOnly = 0, Full = 1 };
 void stats_load(const std::wstring &local_state);
 bool stats_enabled();
+bool stats_panel_wanted(); // 0.3.1.0: the statistics panel and / or the DS4 bridge debug section is on
 void stats_set_enabled(bool on); // saved at once
 StatsMode stats_mode();
 void stats_set_mode(StatsMode m); // saved at once; kept while the overlay is off
@@ -175,6 +176,7 @@ struct OverlayItemRect {
     float x0, y0, x1, y1;
 };
 void overlay_set_info(const OverlayInfo &info);
+bool overlay_quit_pending(); // 0.3.3.25
 OverlayInfo overlay_info();
 // renders the panel (4w x h, premultiplied BGRA rows of 4w*4 bytes); k = pixel scale (1 = 1080p)
 // 0.0.28.0: 4 variants (w each; OFF normal | OFF confirm | ON normal | ON confirm), items[0] = Statistics Overlay,

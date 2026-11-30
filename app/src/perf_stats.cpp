@@ -15,6 +15,8 @@
 // After each update the panel is drawn with Direct2D into a CPU bitmap; the presenter only uploads the new pixels and
 // composites them (shaders/stats.hlsl) over the game frame in the top-right corner.
 #include "common.h"
+#include "ui_theme.h" // 0.3.0.11: Konami-code orange theme
+#include "ds4_bridge.h" // 0.3.1.0: the DS4 bridge debug section
 
 #include <d2d1.h>
 #include <dwrite_1.h>
@@ -69,6 +71,7 @@ std::vector<uint8_t> g_px;
 uint32_t g_px_w = 0, g_px_h = 0, g_px_version = 0;
 
 D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f) {
+    rgb = theme::rgb(rgb); // 0.3.0.11: Konami-code orange theme (no-op unless entered this run)
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
 
@@ -88,10 +91,12 @@ public:
         return true;
     }
     // draws the panel for `mode`; false on failure
-    bool paint(StatsMode mode, const Sample &s, float k, std::vector<uint8_t> &out, uint32_t &w, uint32_t &h) {
+    // 0.3.1.0: `stats` = the performance rows, `ds4` = the DS4 bridge debug section under them (either may be alone)
+    bool paint(StatsMode mode, const Sample &s, float k, std::vector<uint8_t> &out, uint32_t &w, uint32_t &h, bool stats = true, bool ds4 = false) {
         const bool full = mode == StatsMode::Full;
-        w = static_cast<uint32_t>(std::lround((full ? 316.0f : 156.0f) * k));
-        h = static_cast<uint32_t>(std::lround((full ? 174.0f : 54.0f) * k));
+        const float stats_h = stats ? (full ? 174.0f : 54.0f) : 0.0f, ds4_h = ds4 ? 262.0f : 0.0f, gap = stats && ds4 ? 10.0f : 0.0f;
+        w = static_cast<uint32_t>(std::lround((ds4 ? 380.0f : full ? 316.0f : 156.0f) * k));
+        h = static_cast<uint32_t>(std::lround((stats_h + gap + ds4_h) * k));
         com_ptr<IWICBitmap> bmp;
         if (FAILED(wic_->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, bmp.put())))
             return false;
@@ -103,9 +108,19 @@ public:
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         com_ptr<ID2D1SolidColorBrush> b;
         rt->CreateSolidColorBrush(rgba(0xFFFFFF), b.put());
-        const float W = static_cast<float>(w), H = static_cast<float>(h), r = (full ? 18.0f : 16.0f) * k;
+        const float W = static_cast<float>(w), r = (full ? 18.0f : 16.0f) * k;
         rt->BeginDraw();
         rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        if (ds4)
+            paint_ds4(rt.get(), b.get(), k, W, (stats_h + gap) * k);
+        if (!stats) {
+            if (FAILED(rt->EndDraw()))
+                return false;
+            out.resize(static_cast<size_t>(w) * h * 4);
+            const WICRect all{ 0, 0, static_cast<INT>(w), static_cast<INT>(h) };
+            return SUCCEEDED(bmp->CopyPixels(&all, w * 4, static_cast<UINT>(out.size()), out.data()));
+        }
+        const float H = stats_h * k;
         // dark translucent glass, a violet rim, a faint violet top light (readable on bright and dark scenes)
         const D2D1_ROUNDED_RECT rr{ D2D1::RectF(1.0f * k, 1.0f * k, W - 1.0f * k, H - 1.0f * k), r, r };
         b->SetColor(rgba(0x0B0517, 0.80f));
@@ -164,6 +179,73 @@ public:
     }
 
 private:
+    // 0.3.1.0: the DS4 bridge debug section (live controller data, source, packet rate, latency)
+    void glass(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *b, float k, D2D1_RECT_F rc) {
+        const D2D1_ROUNDED_RECT rr{ rc, 18 * k, 18 * k };
+        b->SetColor(rgba(0x0B0517, 0.80f));
+        rt->FillRoundedRectangle(rr, b);
+        b->SetColor(rgba(0xB07CFF, 0.60f));
+        rt->DrawRoundedRectangle(rr, b, 1.5f * k);
+    }
+    void paint_ds4(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *b, float k, float W, float y0) {
+        const float H = 262 * k;
+        glass(rt, b, k, D2D1::RectF(1 * k, y0 + 1 * k, W - 1 * k, y0 + H - 1 * k));
+        const ds4::TransportStatus st = ds4::status();
+        ds4::Sample s{};
+        bool fresh = false;
+        const bool have = ds4::latest(s, fresh);
+        const bool live = have && fresh;
+        text(rt, L"DS4 BRIDGE", 13 * k, DWRITE_FONT_WEIGHT_BOLD, rgba(0xB98BFF), D2D1::RectF(20 * k, y0 + 10 * k, W - 20 * k, y0 + 32 * k), DWRITE_TEXT_ALIGNMENT_LEADING, 3 * k);
+        const wchar_t *state = st.state == ds4::LinkState::Streaming ? (live ? L"LIVE" : L"STALE → NEUTRAL")
+                             : st.state == ds4::LinkState::NoController ? L"NO CONTROLLER"
+                             : st.state == ds4::LinkState::Searching ? L"SEARCHING"
+                             : st.state == ds4::LinkState::Connecting ? L"CONNECTING"
+                             : st.state == ds4::LinkState::Error ? L"ERROR" : L"OFF";
+        text(rt, state, 13 * k, DWRITE_FONT_WEIGHT_BOLD, rgba(live ? 0x8FE3A0 : 0xF2C46B), D2D1::RectF(20 * k, y0 + 10 * k, W - 20 * k, y0 + 32 * k), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        b->SetColor(rgba(0xB48CFF, 0.25f));
+        rt->FillRectangle(D2D1::RectF(20 * k, y0 + 38 * k, W - 20 * k, y0 + 39 * k), b);
+        static const wchar_t *const names[18] = { L"✕", L"○", L"□", L"△", L"L1", L"R1", L"L2", L"R2", L"Share", L"Opt", L"L3", L"R3", L"PS", L"Pad",
+            L"↑", L"↓", L"←", L"→" };
+        wchar_t v[160];
+        float y = y0 + 44 * k;
+        const float row = 24 * k;
+        const auto line = [&](const wchar_t *label, const wchar_t *value) {
+            text(rt, label, 15 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xD9C9FF), D2D1::RectF(20 * k, y, W, y + row), DWRITE_TEXT_ALIGNMENT_LEADING);
+            text(rt, value, 15 * k, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF), D2D1::RectF(96 * k, y, W - 20 * k, y + row), DWRITE_TEXT_ALIGNMENT_LEADING);
+            y += row;
+        };
+        const char *src = have ? (s.source == 1 ? "pi3b" : s.source == 2 ? "picow" : s.source == 4 ? "pc-fake" : "other") : "-";
+        swprintf_s(v, L"%S  ·  %S", src, st.target.empty() ? "-" : st.target.c_str());
+        line(L"Source", v);
+        if (st.latency_ms >= 0)
+            swprintf_s(v, L"%.0f Hz  ·  %.1f ms  ·  ping %.1f", st.rate_hz, st.latency_ms, st.rtt_ms);
+        else
+            swprintf_s(v, L"%.0f Hz  ·  latency –", st.rate_hz);
+        line(L"Link", v);
+        swprintf_s(v, L"%llu lost  ·  battery %s", static_cast<unsigned long long>(st.lost),
+            have && s.battery != 255 ? (std::to_wstring(s.battery) + L"%").c_str() : L"–");
+        line(L"Stats", v);
+        std::wstring bt;
+        if (live)
+            for (int i = 0; i < 18; ++i)
+                if (s.buttons & (1u << i))
+                    bt += (bt.empty() ? L"" : L" ") + std::wstring(names[i]);
+        line(L"Buttons", bt.empty() ? L"–" : bt.c_str());
+        swprintf_s(v, L"L %+.2f %+.2f  R %+.2f %+.2f", live ? s.lx : 0, live ? s.ly : 0, live ? s.rx : 0, live ? s.ry : 0);
+        line(L"Sticks", v);
+        swprintf_s(v, L"L2 %.2f  R2 %.2f", live ? s.l2 : 0, live ? s.r2 : 0);
+        line(L"Triggers", v);
+        swprintf_s(v, L"%+6.1f %+6.1f %+6.1f °/s", live ? s.gyro[0] : 0, live ? s.gyro[1] : 0, live ? s.gyro[2] : 0);
+        line(L"Gyro", v);
+        swprintf_s(v, L"%+5.2f %+5.2f %+5.2f g", live ? s.accel[0] : 0, live ? s.accel[1] : 0, live ? s.accel[2] : 0);
+        line(L"Accel", v);
+        std::wstring tp;
+        if (live)
+            for (const auto &t : s.touch)
+                if (t.active)
+                    tp += (tp.empty() ? L"" : L"  ") + std::to_wstring(t.x) + L"," + std::to_wstring(t.y);
+        line(L"Touch", tp.empty() ? L"–" : tp.c_str());
+    }
     static void fmt_fps(const Sample &s, wchar_t (&v)[64]) {
         if (s.fps >= 0)
             swprintf_s(v, L"%.0f", s.fps);
@@ -268,7 +350,8 @@ void sampler() {
             if (g_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return g_stop; }))
                 break;
         }
-        if (!g_enabled.load()) {
+        const bool ds4_on = ds4::debug_overlay(); // 0.3.1.0
+        if (!g_enabled.load() && !ds4_on) {
             active = false; // no collection while the overlay is off; the next enable starts fresh
             continue;
         }
@@ -320,10 +403,12 @@ void sampler() {
         }
         if (mode != last_mode)
             changed = true, last_mode = mode;
+        if (ds4_on)
+            changed = true; // live controller data: repaint every tick (10 Hz)
         if (changed && painter_ok) {
             std::vector<uint8_t> px;
             uint32_t w = 0, h = 0;
-            if (painter.paint(static_cast<StatsMode>(mode), s, static_cast<float>(g_screen_h) / 1080.0f, px, w, h)) {
+            if (painter.paint(static_cast<StatsMode>(mode), s, static_cast<float>(g_screen_h) / 1080.0f, px, w, h, g_enabled.load(), ds4_on)) {
                 std::lock_guard<std::mutex> lock(g_px_m);
                 g_px.swap(px);
                 g_px_w = w;
@@ -359,6 +444,7 @@ void stats_load(const std::wstring &local_state) {
 }
 
 bool stats_enabled() { return g_enabled.load(); }
+bool stats_panel_wanted() { return g_enabled.load() || ds4::debug_overlay(); } // 0.3.1.0: + the DS4 debug section
 StatsMode stats_mode() { return static_cast<StatsMode>(g_mode.load()); }
 
 // 0.0.30.0: per-game overlay for one session; the global values are kept aside and restored at the end

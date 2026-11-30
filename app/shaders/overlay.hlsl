@@ -14,8 +14,10 @@ cbuffer Overlay : register(b0) {
     float gt;        // global seconds (continuous animation)
     float k;         // pixel scale (1 = 1080p)
     float base;      // 0.0.28.0: u offset of the panel variant pair (0 = statistics overlay OFF, 0.5 = ON)
-    float3 pad;
+    float orange;    // 0.3.0.11: 1 = Konami-code orange theme (ui_theme.hlsli)
+    float2 pad;
 };
+#include "ui_theme.hlsli"
 
 Texture2D<float4> panel_tex : register(t0);
 SamplerState samp : register(s0);
@@ -61,6 +63,7 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         part += step(0.78, h) * smoothstep(l == 0 ? 0.07 : 0.10, 0.0, d) * tw * (l == 0 ? 0.55 : 0.85);
     }
     veil += float3(0.85, 0.70, 1.0) * part * 0.55;
+    veil = vitox_theme(saturate(veil), orange); // 0.3.0.11
     float4 c = float4(veil * a_dim, a_dim);
 
     // ---- side panel ----
@@ -74,7 +77,7 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
         float4 s = lerp(n, cf, confirm) * saturate(anim * 1.6);
         // a soft light sweeping down the glass
         const float sweep = exp(-pow((lp.y - fmod(gt * 260.0 * k, panel.y * 2.0) + panel.y * 0.3) / (220.0 * k), 2.0));
-        s.rgb += float3(0.30, 0.16, 0.55) * 0.10 * sweep * s.a;
+        s.rgb += vitox_theme(float3(0.30, 0.16, 0.55), orange) * 0.10 * sweep * s.a;
         c = s + c * (1.0 - s.a);
 
         // the focused item: pulsing outline glow, a periodic sheen, the press ripple
@@ -98,6 +101,7 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     const float sheen = exp(-pow((p.y - fmod(gt * 520.0 * k, screen.y * 1.6) + screen.y * 0.3) / (150.0 * k), 2.0));
     add += float3(0.62, 0.36, 1.0) * (exp(-de / (3.0 * k)) * 0.9 + exp(-de / (26.0 * k)) * 0.30) * (0.55 + 0.9 * sheen) * saturate(anim * 1.3);
 
+    add = vitox_theme(saturate(add), orange); // 0.3.0.11 (the panel texture itself is themed when it is drawn)
     c.rgb += add * saturate(c.a + 0.35);
     return c;
 }

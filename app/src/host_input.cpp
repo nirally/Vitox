@@ -4,6 +4,7 @@
 // Mapping (Vita3K's default SDL binds): A->Cross B->Circle X->Square Y->Triangle LB->L RB->R View->Select Menu->Start
 // D-pad->D-pad, sticks->analog (Y flipped to SDL's +down), triggers kept as axes (Vita3K maps them only for ext reads).
 #include "common.h"
+#include "ds4_bridge.h" // 0.3.1.0: the DS4 bridge pad slot
 
 #include <vitox_host_input.h>
 
@@ -174,6 +175,9 @@ void overlay_advance() {
     } else {
         cur = script_bits_locked();
     }
+    // 0.3.1.0: the DS4 bridge drives the quick menu too (R3 opens it, the D-pad / Cross / Circle navigate)
+    if (VitoxPadReading d{}; vitox::ds4::pad(&d))
+        cur |= d.buttons;
     const uint32_t edge = cur & ~o.prev;
     o.prev = cur;
     o.suppress &= cur; // a masked button is released: it reaches the game again
@@ -329,8 +333,32 @@ void touch_cursor(VitoxTouchCursor *out) {
     out->press_s = c.ever_pressed ? std::chrono::duration<float>(now - c.pressed).count() : -1.0f;
 }
 
+// 0.3.1.0: the user's button map + stick dead zones (Settings > Input), the same for every pad the game reads
+void apply_input_config(VitoxPadReading *out) {
+    vitox::InputConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(g_cfg_m);
+        cfg = g_cfg;
+    }
+    out->buttons = vitox::input_remap(out->buttons, cfg);
+    apply_deadzone(out->lx, out->ly, cfg.dead_l);
+    apply_deadzone(out->rx, out->ry, cfg.dead_r);
+}
+
 bool read(unsigned slot, VitoxPadReading *out) {
     std::lock_guard<std::mutex> lock(g_m);
+    // 0.3.1.0: the DS4 bridge slot (neutral during the failsafe; R3 belongs to the quick menu like on the Xbox pad)
+    if (slot == VITOX_HOST_DS4_SLOT) {
+        if (!vitox::ds4::pad(out))
+            return false;
+        if (overlay_blocks_locked()) {
+            *out = VitoxPadReading{};
+            return true;
+        }
+        out->buttons &= ~(kBitR3 | g_overlay.suppress);
+        apply_input_config(out);
+        return true;
+    }
     // 0.1.1.6 DIAGNOSTIC: with no physical pad, slot 0 still reports ui-script presses (scripted test runs only; the
     // launcher's overlay fallback reads it to answer common dialogs, Vita3K registers no controller for it)
     if (slot == 0 && !g_pads[0] && !g_script.empty()) {
@@ -357,23 +385,31 @@ bool read(unsigned slot, VitoxPadReading *out) {
         }
     }
     // 0.0.26.0: the user's button map + stick dead zones (Settings > Input)
-    vitox::InputConfig cfg;
-    {
-        std::lock_guard<std::mutex> lock(g_cfg_m);
-        cfg = g_cfg;
+    apply_input_config(out);
+    return true;
+}
+// 0.3.1.0: the DS4 slot's touchpad + motion; while the quick menu is up no finger reaches the game
+bool extra(unsigned slot, VitoxPadExtra *out) {
+    if (slot != VITOX_HOST_DS4_SLOT || !vitox::ds4::extra(out))
+        return false;
+    std::lock_guard<std::mutex> lock(g_m);
+    if (overlay_blocks_locked()) {
+        out->touch[0].down = out->touch[1].down = false;
+        out->rear = false;
     }
-    out->buttons = vitox::input_remap(out->buttons, cfg);
-    apply_deadzone(out->lx, out->ly, cfg.dead_l);
-    apply_deadzone(out->rx, out->ry, cfg.dead_r);
     return true;
 }
 const char *name(unsigned slot) {
     std::lock_guard<std::mutex> lock(g_m);
+    if (slot == 0 && !g_pads[0] && !g_script.empty())
+        return "Vitox scripted pad (DIAGNOSTIC)"; // 0.2.0.60: scripted test runs with no physical pad reach the game too
+    if (slot == VITOX_HOST_DS4_SLOT)
+        return vitox::ds4::present() ? "DualShock 4 (Vitox bridge)" : nullptr;
     return slot < VITOX_HOST_PADS && g_pads[slot] ? "Xbox Controller (Windows.Gaming.Input)" : nullptr;
 }
-uint32_t generation() { return g_gen.load(); }
+uint32_t generation() { return g_gen.load() + vitox::ds4::generation(); } // 0.3.1.0: + DS4 slot added / removed
 
-const VitoxHostInput kHost{ &read, &name, &generation, &touch_cursor, &overlay_tick };
+const VitoxHostInput kHost{ &read, &name, &generation, &touch_cursor, &overlay_tick, &extra };
 
 void add(Gamepad const &g) {
     std::lock_guard<std::mutex> lock(g_m);
@@ -407,6 +443,13 @@ void touch_cursor_state(VitoxTouchCursor *out) { touch_cursor(out); }
 
 void overlay_state(VitoxOverlayTick *out) { overlay_tick(out); }
 
+// 0.3.3.25: Return to Launcher confirmed and the session not ended yet (the app's shutdown watchdog reads it)
+bool overlay_quit_pending() {
+    std::lock_guard<std::mutex> lock(g_m);
+    return g_overlay.enabled && g_overlay.quit;
+}
+
+
 void overlay_session(bool active) {
     std::lock_guard<std::mutex> lock(g_m);
     g_overlay = Overlay{};
@@ -415,6 +458,10 @@ void overlay_session(bool active) {
         refresh(0);
         g_overlay.prev = g_cache[0].buttons; // a button held at launch is not a press
         g_overlay.suppress = g_cache[0].buttons & ~kBitR3;
+    }
+    if (VitoxPadReading d{}; active && vitox::ds4::pad(&d)) { // 0.3.1.0: same for the DS4 (Cross that started the game)
+        g_overlay.prev |= d.buttons;
+        g_overlay.suppress |= d.buttons & ~kBitR3;
     }
 }
 
@@ -454,6 +501,11 @@ void ui_script_load(const std::wstring &path) {
     g_script = std::move(s);
     g_script_t0 = std::chrono::steady_clock::now();
     log_line(Log::Core, "vitox ui_script (DIAGNOSTIC): %u scripted press(es) from %s", static_cast<unsigned>(g_script.size()), narrow(path).c_str());
+    // 0.3.0.11: one-shot. A script left on the console by a test run replayed on every later start of the app (it walked
+    // the library and launched a game by itself), so the file is deleted once read; the harness uploads it per run.
+    f.close();
+    const BOOL del = DeleteFileW(path.c_str());
+    log_line(Log::Core, "vitox ui_script: one-shot, file %s", del ? "deleted" : "NOT deleted");
 }
 
 bool host_pad_poll(VitoxPadReading *out) {
@@ -476,9 +528,21 @@ bool host_pad_poll(VitoxPadReading *out) {
         }
     } catch (...) {
     }
+    // 0.3.1.0: the DS4 bridge navigates the launcher too (buttons OR'ed, the stronger stick wins)
+    bool ds4 = false;
+    if (VitoxPadReading d{}; vitox::ds4::pad(&d)) {
+        ds4 = true;
+        out->buttons |= d.buttons;
+        if (d.lx * d.lx + d.ly * d.ly > out->lx * out->lx + out->ly * out->ly)
+            out->lx = d.lx, out->ly = d.ly;
+        if (d.rx * d.rx + d.ry * d.ry > out->rx * out->rx + out->ry * out->ry)
+            out->rx = d.rx, out->ry = d.ry;
+        out->lt = std::max(out->lt, d.lt);
+        out->rt = std::max(out->rt, d.rt);
+    }
     std::lock_guard<std::mutex> lock(g_m);
     add_script_axes(*out);
-    return any || !g_script.empty();
+    return any || ds4 || !g_script.empty();
 }
 
 // ---- 0.0.26.0 controller settings ----
@@ -614,3 +678,14 @@ void host_input_stop() {
 }
 
 } // namespace vitox
+
+// 0.3.0.7 DIAGNOSTIC: a live button press from the harness (core launcher, live tap x >= 1000: bits = x - 1000 in the
+// ui_script layout, y = hold ms). Added to the scripted presses, so it reaches the game like a ui_script line.
+extern "C" void vitox_host_live_press(uint32_t bits, int hold_ms) {
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto now = std::chrono::steady_clock::now();
+    if (g_script.empty())
+        g_script_t0 = now;
+    ScriptPress p{ std::chrono::duration_cast<std::chrono::milliseconds>(now - g_script_t0).count() + 30, hold_ms > 0 ? hold_ms : 150, bits, {}, false };
+    g_script.push_back(p);
+}

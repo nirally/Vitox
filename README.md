@@ -6,10 +6,10 @@
 [Vita3K](https://github.com/Vita3K/Vita3K) emulator core as a UWP app with a console-friendly library
 launcher, so commercial Vita games and homebrew can be installed from a USB drive and played on an Xbox.
 
-> **Alpha (version 0.3).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
+> **Alpha (version 0.4).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
 > expect bugs and games that do not start. If you find a bug, please report it in
 > [Issues](https://github.com/nirally/Vitox/issues) (game name, title ID and what happened) so it can be fixed.
-> Download the latest build (`vitox-0.3.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
+> Download the latest build (`vitox-0.4.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
 
 ---
 
@@ -66,6 +66,9 @@ the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touc
 | Killzone: Mercenary | PCSA00107 | US | 🟡 In-game | Campaign plays. Corrupted textures, lag spikes, slow texture loading and the smeared glow around text are fixed in 0.3; more work is still planned |
 | Ridge Racer | PCSE00001 | US | ✅ Playable | Plays without issues (needs 0.3 or later) |
 | Run Sackboy! Run! | PCSA00490 | US | ✅ Playable | Runs at 60 FPS (needs 0.3 or later). At the title screen, press **A** to dismiss the empty message box |
+| Metal Gear Solid HD Collection | PCSE00020 | US | ✅ Playable | MGS2 and MGS3 both start from the collection menu (needs 0.4 or later) |
+| LittleBigPlanet PS Vita | PCSA00017 | US | 🟡 In-game | Boots and plays; some backgrounds draw black (needs 0.4 or later) |
+| God of War Collection | PCSA00126 | US | 🟡 In-game | Collection menu and God of War gameplay work (needs 0.4 or later); God of War II not fully tested yet |
 
 **Other games may work too — they simply have not been tested yet.** If you run another game with Vitox
 (working or not), please let me know (open an issue) with the game, its title ID and what you saw, so I can add
@@ -75,7 +78,7 @@ it to the table.
 
 These steps assume your Xbox Series X|S is already in **Developer Mode**.
 
-1. Download `vitox-0.3.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
+1. Download `vitox-0.4.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
    contains `Vitox_<version>_x64.msix` (the app), its certificate (`.cer`) and `Microsoft.VCLibs.x64.14.00.appx`
    (a required dependency).
 2. On the Xbox, open **Dev Home** and note the **Remote Access** address (enable *Remote Access* in Dev Home
@@ -130,7 +133,7 @@ Xbox (Dev Mode, UWP app "Vitox")
 ```
 
 The Vita3K core is used unmodified from upstream commit
-`7224a0fcc769fea781e4166e5f16a2456552f9f5`; every Xbox-specific change is either in this repository's own
+`c7a3caf59198d2ef104438cef75afc6dc4d93611`; every Xbox-specific change is either in this repository's own
 sources or applied as a checked substitution by `core/core-build/CMakeLists.txt` (a build fails if the upstream
 text it expects has changed).
 
@@ -156,7 +159,8 @@ PS Vita firmware.
 - [Dynarmic](https://github.com/lioncash/dynarmic), [Mesa](https://www.mesa3d.org/) (Dozen),
   [psvpfstools](https://github.com/motoharu-gosuto/psvpfstools), miniz and the other libraries Vita3K uses.
 - [Vita3K-Plus](https://github.com/nckstwrt/Vita3K-Plus) by nckstwrt: several Killzone: Mercenary fixes (texture
-  copies, shader maths, mip level selection) follow the approach of that fork.
+  copies, shader maths, mip level selection) follow the approach of that fork, and 0.4 includes several of its shader
+  translation and video/audio fixes.
 - [SteamGridDB](https://www.steamgriddb.com/) for optional artwork.
 
 Vitox is not affiliated with Sony, Microsoft or the Vita3K team. "PlayStation" and "PS Vita" are trademarks of

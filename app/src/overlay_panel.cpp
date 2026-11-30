@@ -4,6 +4,7 @@
 // 0.0.28.0: four variants side by side, w each: statistics overlay OFF (normal | confirm), ON (normal | confirm); two
 // action cards: Statistics Overlay (ON/OFF, toggles at once) and Return to Launcher (A, then A again to confirm).
 #include "common.h"
+#include "ui_theme.h" // 0.3.0.11: Konami-code orange theme
 
 #include <d2d1_1.h>
 #include <dwrite_1.h>
@@ -36,6 +37,7 @@ namespace {
 using winrt::com_ptr;
 
 D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f) {
+    rgb = theme::rgb(rgb); // 0.3.0.11: Konami-code orange theme (no-op unless entered this run)
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
 

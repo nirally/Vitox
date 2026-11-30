@@ -71,9 +71,181 @@ list(APPEND _vitox_sources "${_vitox_dst}")
 set_property(TARGET dynarmic PROPERTY SOURCES ${_vitox_sources})
 message(STATUS "Vitox shim: compiling patched ${_vitox_dst}")
 
+# ---- Vitox shim 2 (0.2.0.61): lazy W^X for the code cache -----------------------------
+# Upstream EnableWriting()/DisableWriting() re-protect the WHOLE committed code cache (16 MB and growing) for every
+# emitted block and every patch. On the Xbox each of those VirtualProtect calls is very expensive, so whenever a game
+# ran code that was not translated yet (new area, cutscene, combat) its thread spent most of its time in them
+# (measured: about half of the busiest game thread during lag spikes). Now the cache stays RX; EnableWriting only
+# opens the 64 KB chunk at the write position, any other write (far code, constant pool, patches in older blocks)
+# faults once and a vectored handler opens just that chunk; DisableWriting closes the chunks that were opened.
+# Growth of the committed range and the prelude keep the upstream whole-range behaviour.
+set(_vitox_src2 "${VITOX_DYNARMIC_SOURCE}/src/dynarmic/backend/x64/block_of_code.cpp")
+set(_vitox_dst2 "${CMAKE_BINARY_DIR}/vitox-patched/block_of_code.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vitox_src2}")
+file(READ "${_vitox_src2}" _vitox_text)
+string(REPLACE "\r\n" "\n" _vitox_text "${_vitox_text}")
+function(vitox_wx_replace old new)
+    string(FIND "${_vitox_text}" "${old}" _pos)
+    if (_pos EQUAL -1)
+        message(FATAL_ERROR "Vitox shim 2: block_of_code.cpp no longer matches; re-check the lazy W^X patch")
+    endif()
+    string(REPLACE "${old}" "${new}" _vitox_text "${_vitox_text}")
+    set(_vitox_text "${_vitox_text}" PARENT_SCOPE)
+endfunction()
+vitox_wx_replace([=[
+HostFeature GetHostFeatures() {
+    HostFeature features = {};
+]=] [=[
+#if defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) && defined(_WIN32)
+// Vitox lazy W^X (see Vitox-M2 dynarmic-build/CMakeLists.txt, shim 2)
+struct VitoxWx {
+    const u8* base = nullptr;  // code cache this thread is writing (nullptr: none)
+    size_t size = 0;           // its committed size
+    bool all = false;          // the whole committed range is writable
+    unsigned count = 0;
+    uintptr_t chunks[48];      // writable 64 KB chunks (start addresses)
+};
+thread_local VitoxWx vitox_wx;
+constexpr uintptr_t VITOX_WX_CHUNK = 0x10000;
+
+// true: the chunk holding addr was made writable now
+bool VitoxWxOpen(VitoxWx& w, uintptr_t addr) {
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(w.base);
+    const uintptr_t hi = lo + w.size;
+    if (addr < lo || addr >= hi)
+        return false;
+    uintptr_t begin = addr & ~(VITOX_WX_CHUNK - 1);
+    const uintptr_t end = begin + VITOX_WX_CHUNK < hi ? begin + VITOX_WX_CHUNK : hi;
+    if (begin < lo)
+        begin = lo;
+    for (unsigned i = 0; i < w.count; i++)
+        if (w.chunks[i] == begin)
+            return false;
+    if (w.count == sizeof(w.chunks) / sizeof(w.chunks[0])) {
+        ProtectMemory(w.base, w.size, false);
+        w.all = true;
+        return true;
+    }
+    ProtectMemory(reinterpret_cast<const void*>(begin), end - begin, false);
+    w.chunks[w.count++] = begin;
+    return true;
+}
+
+void VitoxWxClose(VitoxWx& w) {
+    if (w.all) {
+        ProtectMemory(w.base, w.size, true);
+    } else {
+        const uintptr_t hi = reinterpret_cast<uintptr_t>(w.base) + w.size;
+        for (unsigned i = 0; i < w.count; i++)
+            ProtectMemory(reinterpret_cast<const void*>(w.chunks[i]), (w.chunks[i] + VITOX_WX_CHUNK < hi ? w.chunks[i] + VITOX_WX_CHUNK : hi) - w.chunks[i], true);
+    }
+    w.base = nullptr;
+    w.size = 0;
+    w.all = false;
+    w.count = 0;
+}
+
+LONG CALLBACK VitoxWxHandler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* r = ep->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || r->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    VitoxWx& w = vitox_wx;
+    if (!w.base || w.all)
+        return EXCEPTION_CONTINUE_SEARCH;
+    return VitoxWxOpen(w, static_cast<uintptr_t>(r->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool VitoxWxInstalled() {
+    static const bool installed = [] {
+        using AddVeh = PVOID(WINAPI*)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+        const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        const AddVeh add = k32 ? reinterpret_cast<AddVeh>(GetProcAddress(k32, "AddVectoredExceptionHandler")) : nullptr;
+        return add && add(1, VitoxWxHandler) != nullptr;
+    }();
+    return installed;
+}
+
+// the committed range of a code cache grew (new pages are committed read-write)
+void VitoxWxGrown(const u8* code, size_t committed, bool prelude_complete) {
+    VitoxWx& w = vitox_wx;
+    if (w.base == code) {
+        w.size = committed;
+        ProtectMemory(code, committed, false);
+        w.all = true;
+    } else if (prelude_complete) {
+        ProtectMemory(code, committed, true);
+    }
+}
+#endif
+
+HostFeature GetHostFeatures() {
+    HostFeature features = {};
+]=])
+vitox_wx_replace([=[
+void BlockOfCode::EnableWriting() {
+#ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+#    ifdef _WIN32
+    ProtectMemory(getCode(), committed_size, false);
+#    else]=] [=[
+void BlockOfCode::EnableWriting() {
+#ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+#    ifdef _WIN32
+    if (!VitoxWxInstalled()) {
+        ProtectMemory(getCode(), committed_size, false);
+        return;
+    }
+    VitoxWx& w = vitox_wx;
+    if (w.base && w.base != getCode())
+        VitoxWxClose(w);  // another cache was left open by this thread
+    w.base = getCode();
+    w.size = committed_size;
+    if (!prelude_complete) {
+        if (!w.all) {
+            ProtectMemory(getCode(), committed_size, false);
+            w.all = true;
+        }
+        return;
+    }
+    if (!w.all)
+        VitoxWxOpen(w, reinterpret_cast<uintptr_t>(getCurr()));
+#    else]=])
+vitox_wx_replace([=[
+void BlockOfCode::DisableWriting() {
+#ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+#    ifdef _WIN32
+    ProtectMemory(getCode(), committed_size, true);
+#    else]=] [=[
+void BlockOfCode::DisableWriting() {
+#ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
+#    ifdef _WIN32
+    if (!VitoxWxInstalled() || vitox_wx.base != getCode()) {
+        ProtectMemory(getCode(), committed_size, true);
+        return;
+    }
+    vitox_wx.size = committed_size;
+    VitoxWxClose(vitox_wx);
+#    else]=])
+vitox_wx_replace([=[
+        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
+]=] [=[
+        VirtualAlloc(top_, committed_size, MEM_COMMIT, PAGE_READWRITE);
+        VitoxWxGrown(getCode(), committed_size, prelude_complete);
+]=])
+file(WRITE "${_vitox_dst2}.tmp" "${_vitox_text}")
+file(COPY_FILE "${_vitox_dst2}.tmp" "${_vitox_dst2}" ONLY_IF_DIFFERENT)
+get_target_property(_vitox_sources dynarmic SOURCES)
+list(FIND _vitox_sources "backend/x64/block_of_code.cpp" _vitox_idx)
+if (_vitox_idx EQUAL -1)
+    message(FATAL_ERROR "Vitox shim 2: backend/x64/block_of_code.cpp not found in dynarmic SOURCES")
+endif()
+list(REMOVE_AT _vitox_sources ${_vitox_idx})
+list(APPEND _vitox_sources "${_vitox_dst2}")
+set_property(TARGET dynarmic PROPERTY SOURCES ${_vitox_sources})
+message(STATUS "Vitox shim 2: compiling patched ${_vitox_dst2}")
+
 # Candidate upstream/local integration patch; review before carrying it past M3.
 # The A64 emitter (a64_emit_x64.cpp, A64EmitX64 ctor) has the same ordering; A64 is not built here.
-set(VITOX_DYNARMIC_SHIMS "a32_emit_x64-fastmem-cb-before-prelude-complete")
+set(VITOX_DYNARMIC_SHIMS "a32_emit_x64-fastmem-cb-before-prelude-complete block_of_code-lazy-wx")
 
 # Record exactly what the probe links, for its logs (out\dynarmic\vitox-patched\vitox_dynarmic_build.h).
 execute_process(COMMAND git -C "${VITOX_DYNARMIC_SOURCE}" rev-parse HEAD

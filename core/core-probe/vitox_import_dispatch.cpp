@@ -10,7 +10,7 @@
 
 #include <module/bridge.h>
 
-#include <cpu/functions.h>      // M7B.6: read_reg / read_sp
+#include <vitox_cpu_compat.h> // upstream-sync: was <cpu/functions.h>      // M7B.6: read_reg / read_sp
 #include <emuenv/state.h>       // M7B.6
 #include <kernel/state.h>       // M8B.1 trap: guest threads
 #include <kernel/thread/thread_state.h>
@@ -20,12 +20,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 // The selected exports: X(name). Every one is the ImportFn object defined by the real module TU (EXPORT macro).
@@ -179,10 +182,22 @@
     /* 0.1.1.1 (BOOT-4, Project DIVA X trap sceCameraIsActive): upstream-REAL SceCamera over the INERT camera backend (compat/vitox_camera_inert.cpp: no SDL, no device; Camera::open fails with SCE_CAMERA_ERROR_NOT_OPEN, so the game sees a camera that cannot be opened). No host camera access. The camera imports of Project DIVA X / WipEout 2048 / Sly Cooper */ \
     X(sceCameraClose) X(sceCameraGetReverse) X(sceCameraIsActive) X(sceCameraOpen) X(sceCameraRead) X(sceCameraSetAntiFlicker) X(sceCameraSetAutoControlHold) X(sceCameraSetBacklight) X(sceCameraSetISO) X(sceCameraSetNightmode) X(sceCameraSetReverse) X(sceCameraSetWhiteBalance) X(sceCameraStart) X(sceCameraStop) \
     /* 0.1.1.9 (WipEout 2048 Game Mode menu: taps never select; trap sceTouchGetPixelDensity2 from the firmware libsystemgesture LLE added in 0.1.1.8): upstream-REAL SceTouch exports (fixed panel values / touch_get / force mode) */ \
-    X(sceTouchGetPixelDensity) X(sceTouchGetPixelDensity2) X(sceTouchPeek2) X(sceTouchRead2) X(sceTouchDisableTouchForce)
+    X(sceTouchGetPixelDensity) X(sceTouchGetPixelDensity2) X(sceTouchPeek2) X(sceTouchRead2) X(sceTouchDisableTouchForce) \
+    /* 0.2.0.71 (user request 2026-11-13: make Run Sackboy! Run! and Ridge Racer boot; traps sceNpSnsFacebookInit / sceLocationInit): pre-run import closure of the two eboots - the unselected imports whose upstream TUs are built or added (SceLibLocation, SceNearUtil, SceNpCommerce2, SceNpMessage, SceNpSnsFacebook: every export UNIMPLEMENTED upstream), upstream-REAL or UNIMPLEMENTED/STUBBED upstream (= the upstream path; store, near, Facebook, NP: no network); excluded as before: SceNet host sockets and SceHttp requests (real traffic), sceNetCheckDialog* (M9A.5 deny list); LLE-bound SceLibc/SceFios2/SceLibft2/ScePvf/SceUlt/SceSmart/SceFace imports resolve to the loaded modules; ledger scratchpad b2/selected.txt + excluded.txt */ \
+    X(sceAppUtilBgdlGetStatus) X(sceAppUtilLaunchWebBrowser) X(sceNpProfileDialogAbort) X(sceNpProfileDialogGetResult) X(sceNpProfileDialogGetStatus) X(sceNpProfileDialogInit) X(sceNpProfileDialogTerm) X(sceNpSnsFacebookDialogGetResultLongToken) X(sceNpSnsFacebookDialogGetStatus) X(sceNpSnsFacebookDialogInit) X(sceNpSnsFacebookDialogTerm) X(sceNpTrophySetupDialogAbort) X(sceSaveDataDialogProgressBarInc) X(sceStoreCheckoutDialogGetResult) X(sceStoreCheckoutDialogGetStatus) X(sceStoreCheckoutDialogInit) X(sceStoreCheckoutDialogTerm) X(sceGameCustomDataDialogGetResult) X(sceGameCustomDataDialogGetStatus) X(sceGameCustomDataDialogInit) X(sceGameCustomDataDialogTerm) X(sceMotionMagnetometerOn) X(sceRtcTickAddDays) X(sceRtcTickAddHours) X(sceGxmDepthStencilSurfaceInitDisabled) X(sceKernelDeleteSimpleEvent) X(sceKernelGetThreadCpuAffinityMask) X(sceKernelSetEvent) X(_ZN3sce4Json5Array8iteratorppEv) X(_ZN3sce4Json5ValueC1ERKNS0_6ObjectE) X(_ZN3sce4Json6Object8iteratorC1Ev) X(_ZN3sce4Json6Object8iteratorD1Ev) X(_ZN3sce4Json6Object8iteratoraSERKS2_) X(_ZN3sce4Json6Object8iteratorppEv) X(_ZN3sce4Json6ObjectC1ERKS1_) X(_ZN3sce4Json6ObjectaSERKS1_) X(_ZN3sce4Json6StringaSERKS1_) X(_ZNK3sce4Json5Array8iteratorptEv) X(_ZNK3sce4Json5Value10getIntegerEv) X(_ZNK3sce4Json5Value9getObjectEv) X(_ZNK3sce4Json6Object3endEv) X(_ZNK3sce4Json6Object5beginEv) X(_ZNK3sce4Json6Object8iteratorneES2_) X(_ZNK3sce4Json6Object8iteratorptEv) X(_ZNK3sce4Json6String4sizeEv) X(_ZNK3sce4Json6String7compareEPKc) X(sceKernelCreateSimpleEvent) X(sceKernelWaitEvent) X(sceLocationClose) X(sceLocationConfirm) X(sceLocationConfirmGetResult) X(sceLocationConfirmGetStatus) X(sceLocationGetLocation) X(sceLocationInit) X(sceLocationOpen) X(sceLocationTerm) X(sceNearCloseDiscoveredGiftImage) X(sceNearCloseReceivedGiftData) X(sceNearFinalize) X(sceNearGetDiscoveredGiftInfo) X(sceNearGetDiscoveredGiftSender) X(sceNearGetDiscoveredGiftStatus) X(sceNearGetLastNeighborFoundDateTime) X(sceNearGetMyStatus) X(sceNearGetNeighbors) X(sceNearGetNewNeighbors) X(sceNearGetRecentNeighbors) X(sceNearInitialize) X(sceNearLaunchNearAppForDownload) X(sceNearLaunchNearAppForUpdate) X(sceNearOpenDiscoveredGiftImage) X(sceNearOpenReceivedGiftData) X(sceNearReadDiscoveredGiftImage) X(sceNearReadReceivedGiftData) X(sceNearSetGift) X(sceNetAdhocMatchingAbortSendData) X(sceNetAdhocMatchingSetHelloOpt) X(sceNgsSystemLock) X(sceNgsSystemUnlock) X(sceNgsVoiceDefGetSimpleAtrac9Voice) X(sceNgsVoiceDefGetSimpleVoice) X(sceNgsVoicePatchSetVolume) X(sceNpBasicGetPlaySessionLog) X(sceNpBasicGetPlaySessionLogSize) X(sceNpCommerce2CreateCtx) X(sceNpCommerce2CreateSessionCreateReq) X(sceNpCommerce2CreateSessionGetResult) X(sceNpCommerce2CreateSessionStart) X(sceNpCommerce2DestroyCtx) X(sceNpCommerce2DestroyGetCategoryContentsResult) X(sceNpCommerce2DestroyGetProductInfoResult) X(sceNpCommerce2DestroyReq) X(sceNpCommerce2GetCategoryContentsCreateReq) X(sceNpCommerce2GetCategoryContentsGetResult) X(sceNpCommerce2GetCategoryContentsStart) X(sceNpCommerce2GetCategoryInfo) X(sceNpCommerce2GetCategoryInfoFromContentInfo) X(sceNpCommerce2GetContentInfo) X(sceNpCommerce2GetContentRatingDescriptor) X(sceNpCommerce2GetContentRatingInfoFromGameProductInfo) X(sceNpCommerce2GetGameProductInfo) X(sceNpCommerce2GetGameProductInfoFromContentInfo) X(sceNpCommerce2GetGameSkuInfoFromGameProductInfo) X(sceNpCommerce2GetPrice) X(sceNpCommerce2GetProductInfoCreateReq) X(sceNpCommerce2GetProductInfoGetResult) X(sceNpCommerce2GetProductInfoStart) X(sceNpCommerce2GetSessionInfo) X(sceNpCommerce2HidePsStoreIcon) X(sceNpCommerce2Init) X(sceNpCommerce2InitGetCategoryContentsResult) X(sceNpCommerce2InitGetProductInfoResult) X(sceNpCommerce2ShowPsStoreIcon) X(sceNpCommerce2StartEmptyStoreCheck) X(sceNpCommerce2StopEmptyStoreCheck) X(sceNpCommerce2Term) X(sceNpAuthAbortRequest) X(sceNpCmpNpId) X(sceNpSetPlatformType) X(sceNpManagerGetAccountRegion) X(sceNpManagerGetCachedParam) X(sceNpUnregisterServiceStateCallback) X(sceNpMatching2AbortRequest) X(sceNpMatching2GetRoomDataInternal) X(sceNpMatching2SendRoomChatMessage) X(sceNpMatching2SetUserInfo) X(sceNpMessageGetAttachedData) X(sceNpMessageInit) X(sceNpMessageSetAttachedDataUsedFlag) X(sceNpMessageSyncMessage) X(sceNpMessageTerm) X(sceNpScoreGetFriendsRankingAsync) X(sceNpScoreWaitAsync) X(sceNpSnsFacebookCreateRequest) X(sceNpSnsFacebookDeleteRequest) X(sceNpSnsFacebookGetLongAccessToken) X(sceNpSnsFacebookInit) X(sceNpSnsFacebookTerm) X(sceNpTrophyGetGameIcon) X(sceNpTrophyGetGameInfo) X(sceNpTrophyGetGroupIcon) X(sceNpTrophyGetGroupInfo) X(sceNpTrophyGetTrophyIcon) X(sceNpTssGetSmallStorageAsync) X(sceNpTusAddAndGetVariableAsync) X(sceNpTusAddAndGetVariableVUserAsync) X(sceNpTusGetMultiSlotVariableAsync) X(sceNpTusGetMultiUserVariableVUserAsync) X(sceNpTusSetMultiSlotVariableAsync) X(sceNpTusSetMultiSlotVariableVUserAsync) X(sceNpTusWaitAsync) X(sceNpBandwidthTestAbort) X(sceNpBandwidthTestGetStatus) X(sceNpBandwidthTestInitStart) X(sceNpBandwidthTestShutdown) X(sceNpLookupAvatarImage) X(sceNpLookupAvatarImageAsync) X(sceNpLookupNpId) X(sceNpLookupNpIdAsync) X(sceNpLookupUserProfile) X(sceNpLookupWaitAsync) X(sceNpWordFilterAbortRequest) X(sceNpWordFilterCensorComment) X(sceNpWordFilterCensorCommentAsync) X(sceNpWordFilterCreateRequest) X(sceNpWordFilterCreateTitleCtx) X(sceNpWordFilterDeleteRequest) X(sceNpWordFilterDeleteTitleCtx) X(sceNpWordFilterInit) X(sceNpWordFilterPollAsync) X(sceNpWordFilterSanitizeComment) X(sceNpWordFilterSanitizeCommentAsync) X(sceNpWordFilterSetTimeout) X(sceNpWordFilterTerm) X(sceNpWebApiAbortRequest) X(sceNpWebApiCheckCallback) X(sceNpWebApiCreateHandle) X(sceNpWebApiCreatePushEventFilter) X(sceNpWebApiCreateServicePushEventFilter) X(sceNpWebApiDeletePushEventFilter) X(sceNpWebApiGetHttpResponseHeaderValue) X(sceNpWebApiGetHttpResponseHeaderValueLength) X(sceNpWebApiGetHttpStatusCode) X(sceNpWebApiRegisterPushEventCallback) X(sceNpWebApiRegisterServicePushEventCallback) X(sceNpWebApiSendRequest) X(sceNpWebApiUnregisterPushEventCallback) X(sceNpWebApiUnregisterServicePushEventCallback) X(sceNpWebApiUtilityParseNpId) X(sceRtcGetAccumulativeTime) \
+    /* 0.2.0.72 (Run Sackboy! Run! trap sceHttpCreateConnectionWithURL, thread HttpFileGetThread): the SceHttp exports that move no data (delete, option flags, callback registration; UriEscape/AbortRequest are UNIMPLEMENTED upstream). The request path itself stays unselected and is answered offline, see k_offline_http_nids */ \
+    X(sceHttpDeleteRequest) X(sceHttpDeleteConnection) X(sceHttpsDisableOption2) X(sceHttpsEnableOption2) X(sceHttpsSetSslCallback) X(sceHttpUriEscape) X(sceHttpAbortRequest) \
+    /* 0.3.0.1 (user request 2026-11-15: make LittleBigPlanet PS Vita and Metal Gear Solid HD Collection boot; traps sceAppUtilAppParamGetInt / sceKernelWaitMultipleEvents): pre-run import closure of the two eboots - upstream-REAL or UNIMPLEMENTED/STUBBED upstream (= the upstream path; Near, NP friend list, PS Store commerce: no network), sceCameraSetEffect (over the inert camera backend), SceHttp exports that move no data (UriBuild, ParseResponseHeader, callback/cookie options); excluded: SceNet host sockets/epoll/resolver (real traffic), SceHttp request path + sceNetCheckDialog* (answered offline in vitox_import_trap), SceAudioIn (upstream opens the host microphone through SDL: answered as a silent microphone in vitox_import_trap); ledger scratchpad b2/selected.txt + excluded.txt */ \
+    X(sceAppUtilAppEventParseNpAppDataMessage) X(sceAppUtilAppParamGetInt) X(sceAudiodecDecodeNFrames) X(sceAudiodecGetInternalError) X(sceNpFriendListDialogAbort) X(sceNpFriendListDialogGetStatus) X(sceNpFriendListDialogInit) X(sceNpFriendListDialogTerm) X(_sceGxmTextureSetHeight) X(_sceGxmTextureSetWidth) X(sceGxmProgramIsFragColorUsed) X(sceGxmShaderPatcherGetFragmentProgramRefCount) X(sceGxmShaderPatcherGetVertexProgramRefCount) X(sceImeSetCaret) X(sceImeSetPreeditGeometry) X(sceImeSetText) X(sceKernelClearEvent) X(sceKernelPollEvent) X(sceKernelWaitMultipleEvents) X(sceLiveAreaUpdateFrameAsync) X(sceNearConvertDiscoveredGiftParam) X(sceNearDeleteDiscoveredGift) X(sceNearDeleteGift) X(sceNearFinalizeAndLaunchNearApp) X(sceNearGetDiscoveredGifts) X(sceNearGetGift) X(sceNearRefresh) X(sceNpBasicGetGamePresenceOfFriend) X(sceNpCommerce2AbortReq) X(sceNpCommerce2DestroyGetProductInfoListResult) X(sceNpCommerce2GetGameProductInfoFromGetProductInfoListResult) X(sceNpCommerce2GetProductInfoListCreateReq) X(sceNpCommerce2GetProductInfoListGetResult) X(sceNpCommerce2GetProductInfoListStart) X(sceNpCommerce2InitGetProductInfoListResult) X(sceCameraSetEffect) X(sceHttpUriBuild) X(sceHttpParseResponseHeader) X(sceHttpSetAuthInfoCallback) X(sceHttpSetCookieEnabled) X(sceHttpSetRedirectCallback) \
+    /* 0.3.0.3 (MGS HD Collection: the launcher LoadExecs MGS3.self / MGS2.self, both trap sceNgsSystemSetParamErrorCallback): pre-run import closure of the two executables - sceKernelSendMsgPipe (upstream-REAL), sceNgsModuleGetPreset, sceNgsSystemSetParamErrorCallback, sceSystemGestureGetTouchEventByEventID (UNIMPLEMENTED upstream = the upstream path); SceNet sockets + sceNetCheckDialog* answered offline in vitox_import_trap; ledger scratchpad b2/selected.txt */ \
+    X(sceKernelSendMsgPipe) X(sceNgsModuleGetPreset) X(sceNgsSystemSetParamErrorCallback) X(sceSystemGestureGetTouchEventByEventID)
 
+// Option 2 (late 2026): every other upstream-implemented export (network modules excluded), generated by
+// C:/Vitox/tools/hleall/gen.py; the hand-curated list above stays first.
+#include "vitox_auto_imports.inc"
+#define VITOX_ALL_IMPORTS(X) VITOX_SELECTED_IMPORTS(X) VITOX_AUTO_IMPORTS(X)
 #define X(name) extern const ImportFn import_##name;
-VITOX_SELECTED_IMPORTS(X)
+VITOX_ALL_IMPORTS(X)
 #undef X
 // LIBRARY_INIT(SceSysmem): the same object Vita3K's init_libraries() calls (library_init_list.inc)
 extern const LibraryInitFn import_library_init_SceSysmem;
@@ -190,6 +205,7 @@ extern const LibraryInitFn import_library_init_SceSysmem;
 extern const LibraryInitFn import_library_init_SceFiber;
 // M9A.6: LIBRARY_INIT(SceAudiodec) creates AudiodecState
 extern const LibraryInitFn import_library_init_SceAudiodec;
+extern const LibraryInitFn import_library_init_SceSharedFb; // option 2: its exports are routed now
 
 namespace {
 
@@ -208,7 +224,7 @@ constexpr uint32_t nid_of(std::string_view name) {
 #define X(name)                                  \
     constexpr uint32_t k_##name = nid_of(#name); \
     static_assert(k_##name != 0, "selected export " #name " missing from Vita3K nids.inc");
-VITOX_SELECTED_IMPORTS(X)
+VITOX_ALL_IMPORTS(X)
 #undef X
 
 // M9A.5 deny list: exports that must NEVER be selected. sceNetCheckDialogInit(SCE_NETCHECK_DIALOG_MODE_ADHOC_CONN) sets
@@ -223,7 +239,7 @@ constexpr bool vitox_denied(uint32_t nid) {
     return false;
 }
 #define X(name) static_assert(!vitox_denied(k_##name), "M9A.5 deny list: " #name " must not be selected (adhoc network activation)");
-VITOX_SELECTED_IMPORTS(X)
+VITOX_ALL_IMPORTS(X)
 #undef X
 
 // the import tables of the homebrews (vita-elf-create -v) must name exactly these values
@@ -288,7 +304,7 @@ static_assert(k_sceAppUtilStoreBrowse == 0x85FA94EE && k_sceAvcdecDecodeAvailabl
 static_assert(k__ZN3sce4Json11Initializer10initializeEPKNS0_13InitParameterE == 0xA3EA44E9 && k__ZN3sce4Json11Initializer9terminateEv == 0x30AD8C6A && k__ZN3sce4Json11InitializerC1Ev == 0x5405EE04 && k__ZN3sce4Json11InitializerD1Ev == 0xA19AA8B4 && k__ZN3sce4Json12MemAllocator11notifyErrorEijPv == 0x38C51D0C && k__ZN3sce4Json12MemAllocatorC2Ev == 0x5EC4F6CB && k__ZN3sce4Json12MemAllocatorD2Ev == 0x47A56DF5 && k__ZN3sce4Json5Array8iteratorD1Ev == 0x866C0131 && k__ZN3sce4Json5Array8iteratorppEi == 0x883F0120 && k__ZN3sce4Json5Array9push_backERKNS0_5ValueE == 0x21AE1E00 && k__ZN3sce4Json5ArrayC1Ev == 0x8090B2D1 && k__ZN3sce4Json5ArrayD1Ev == 0xAA0C1A25 && k__ZN3sce4Json5ArrayaSERKS1_ == 0xBFE9F993 && k__ZN3sce4Json5Value3setERKNS0_6ObjectE == 0x8725FD85 && k__ZN3sce4Json5Value5clearEv == 0xC9813AC7 && k__ZN3sce4Json5Value9serializeERNS0_6StringE == 0xCFC4D75F && k__ZN3sce4Json5ValueC1ERKNS0_5ArrayE == 0x0E917571 && k__ZN3sce4Json5ValueC1ERKNS0_6StringE == 0xB7582884 && k__ZN3sce4Json5ValueC1Eb == 0x7A6FE666 && k__ZN3sce4Json5ValueC1Ev == 0x7A9DECC0 && k__ZN3sce4Json5ValueC1Ex == 0x1B23D989 && k__ZN3sce4Json5ValueD1Ev == 0xE07648EC && k__ZN3sce4Json5ValueaSERKS1_ == 0x705ED2BB && k__ZN3sce4Json6ObjectC1Ev == 0xB669382C && k__ZN3sce4Json6ObjectD1Ev == 0x3CF6AF04 && k__ZN3sce4Json6ObjectixERKNS0_6StringE == 0x8F2E1720 && k__ZN3sce4Json6Parser5parseERNS0_5ValueEPKcj == 0x59B1A5B8 && k__ZN3sce4Json6StringC1EPKc == 0x70703FC7 && k__ZN3sce4Json6StringC1Ev == 0x692125B6 && k__ZN3sce4Json6StringD1Ev == 0xB70F12A8 && k__ZNK3sce4Json5Array3endEv == 0x0F533297 && k__ZNK3sce4Json5Array4sizeEv == 0x9DC07B95 && k__ZNK3sce4Json5Array5beginEv == 0x82074D93 && k__ZNK3sce4Json5Array8iteratordeEv == 0x81EF83DC && k__ZNK3sce4Json5Array8iteratorneES2_ == 0x5467A38D && k__ZNK3sce4Json5Value10getBooleanEv == 0x7DDFCAE2 && k__ZNK3sce4Json5Value11getUIntegerEv == 0x35EAAEDA && k__ZNK3sce4Json5Value7getTypeEv == 0xA95EF0EC && k__ZNK3sce4Json5Value8getArrayEv == 0x000926DB && k__ZNK3sce4Json5Value9getStringEv == 0xBC3391BE && k__ZNK3sce4Json5ValueixEPKc == 0xD5B3E509 && k__ZNK3sce4Json5ValueixEj == 0x3CE5DEC7 && k__ZNK3sce4Json6String5c_strEv == 0x327D74CE && k__ZNK3sce4Json6String6lengthEv == 0x35F974C1 && k_sceAppUtilAppEventParseSessionInvitation == 0xA58E6FCE && k_sceAppUtilReceiveAppEvent == 0xEE0DBED9 && k_sceCommonDialogIsRunning == 0x043A353E && k_sceGameUpdateInit == 0x2F401247 && k_sceGameUpdateRun == 0x3C616238 && k_sceGameUpdateTerm == 0x48D879BA && k_sceGxmColorSurfaceInitDisabled == 0x613639FA && k_sceGxmTransferCopy == 0x62312BF8 && k_sceInvitationDialogGetResult == 0xEA14FB1E && k_sceInvitationDialogGetStatus == 0x5B735F60 && k_sceInvitationDialogInit == 0x8723A5F2 && k_sceInvitationDialogTerm == 0x4136382C && k_sceNetAdhocMatchingCancelTarget == 0x04FF010C && k_sceNetAdhocMatchingCreate == 0x7BAD7EA2 && k_sceNetAdhocMatchingDelete == 0x7BCDD889 && k_sceNetAdhocMatchingGetMembers == 0x85B23CEB && k_sceNetAdhocMatchingInit == 0x8E0E0EAE && k_sceNetAdhocMatchingSelectTarget == 0x9A6B1D0F && k_sceNetAdhocMatchingSendData == 0x83C0E435 && k_sceNetAdhocMatchingStart == 0xF13E17BE && k_sceNetAdhocMatchingStop == 0x63ABB632 && k_sceNetAdhocMatchingTerm == 0x6E195CD1 && k_sceNetCtlAdhocDisconnect == 0xED43B79A && k_sceNetCtlAdhocGetInAddr == 0x7118C99D && k_sceNetCtlAdhocGetPeerList == 0x77586C59 && k_sceNetCtlInetGetInfo == 0xB26D07F3 && k_sceNetGetStatisticsInfo == 0xA86F8FE5 && k_sceNetHtons == 0x9FA3207B && k_sceNetTerm == 0xEA3CC286 && k_sceNpBasicRecordPlaySessionLog == 0x3B0A7F47 && k_sceNpFriendList2DialogGetResult == 0xC0CF1ED4 && k_sceNpFriendList2DialogGetStatus == 0xAC735AF9 && k_sceNpFriendList2DialogInit == 0xBBCDF66D && k_sceNpFriendList2DialogTerm == 0x05B18EA3 && k_sceNpMatching2AbortContextStart == 0xF2847E3B && k_sceNpMatching2ContextStart == 0xBB2E7559 && k_sceNpMatching2ContextStop == 0x506454DE && k_sceNpMatching2CreateContext == 0xADF578E1 && k_sceNpMatching2CreateJoinRoom == 0x818A9499 && k_sceNpMatching2DestroyContext == 0x368AA759 && k_sceNpMatching2GetRoomDataExternalList == 0x5BE8B86F && k_sceNpMatching2GetRoomMemberDataInternal == 0x28C643B7 && k_sceNpMatching2GetServerLocal == 0x65C0FEED && k_sceNpMatching2GetUserInfoList == 0x78521326 && k_sceNpMatching2GetWorldInfoList == 0xC086B560 && k_sceNpMatching2JoinRoom == 0x33F7D5AE && k_sceNpMatching2KickoutRoomMember == 0xA8021394 && k_sceNpMatching2LeaveRoom == 0xC8B0C9EE && k_sceNpMatching2RegisterContextCallback == 0xF9E35566 && k_sceNpMatching2RegisterLobbyEventCallback == 0x3C507D4A && k_sceNpMatching2RegisterLobbyMessageCallback == 0x4E3193D2 && k_sceNpMatching2RegisterRoomEventCallback == 0xF486991B && k_sceNpMatching2RegisterRoomMessageCallback == 0xFA51949B && k_sceNpMatching2RegisterSignalingCallback == 0x1C60BC5B && k_sceNpMatching2SearchRoom == 0xD48BAF13 && k_sceNpMatching2SendRoomMessage == 0x7B908D99 && k_sceNpMatching2SetDefaultRequestOptParam == 0xF3A43C50 && k_sceNpMatching2SetRoomDataExternal == 0x8F88AC7E && k_sceNpMatching2SetRoomDataInternal == 0x94784A8C && k_sceNpMatching2SetRoomMemberDataInternal == 0xD3096C55 && k_sceNpMatching2SignalingGetConnectionInfo == 0x20598618 && k_sceNpMatching2SignalingGetConnectionStatus == 0x4E4C55BD && k_sceNpMatching2SignalingGetPingInfo == 0x881F7428 && k_sceNpMatching2Term == 0x0124641C && k_sceNpScoreAbortRequest == 0xA7E93CE1 && k_sceNpScoreCensorComment == 0xA0C94D46 && k_sceNpScoreGetBoardInfo == 0x00F90E7B && k_sceNpScoreGetFriendsRanking == 0x4F795659 && k_sceNpScoreGetGameData == 0xDFAD64D3 && k_sceNpScoreGetRankingByNpId == 0xBAE55B34 && k_sceNpScoreGetRankingByNpIdAsync == 0x45CD1D00 && k_sceNpScoreGetRankingByRange == 0x427D3412 && k_sceNpScoreRecordGameData == 0xC2862B67 && k_sceNpScoreRecordScore == 0x320C0277 && k_sceNpScoreSanitizeComment == 0x6FD2041A && k_sceNpTusAbortRequest == 0x2C5F1162 && k_sceNpTusCreateRequest == 0x99DC7420 && k_sceNpTusCreateTitleCtx == 0xF1D9529E && k_sceNpTusDeleteRequest == 0xB46B5D7F && k_sceNpTusDeleteTitleCtx == 0xD53D3692 && k_sceNpTusGetDataAsync == 0x883AC44A && k_sceNpTusPollAsync == 0xC003C588 && k_sceNpTusSetDataAsync == 0x9FABA1E5 && k_sceNpTusTerm == 0x7EDC33B3 && k_sceNpWebApiCreateRequest == 0x6FC7357E && k_sceNpWebApiDeleteRequest == 0x57B2826E && k_sceNpWebApiInitialize == 0x8519EB34 && k_sceNpWebApiReadData == 0xBA75BF6E && k_sceNpWebApiSendRequest2 == 0x1E37862A && k_sceNpWebApiSetNpTitleId == 0x9AE6BC46 && k_sceNpWebApiTerminate == 0x001254C2 && k_sceRtcFormatRFC3339LocalTime == 0x742250A9 && k_sceRtcGetCurrentNetworkTick == 0xCDDD25FE && k_sceRtcGetTick == 0xF2B238E2 && k_sceRtcSetTick == 0xCD89F464 && k_sceRudpActivate == 0xF1151D91 && k_sceRudpBind == 0x8B766108 && k_sceRudpCreateContext == 0x772C07E8 && k_sceRudpEnableInternalIOThread == 0x3A495E69 && k_sceRudpEnd == 0x3EA0961E && k_sceRudpGetContextStatus == 0xD620B557 && k_sceRudpGetOption == 0xE68005E3 && k_sceRudpGetSizeReadable == 0x6B74CA22 && k_sceRudpInit == 0x22C9AA29 && k_sceRudpInitiate == 0x46B635BD && k_sceRudpPollControl == 0x18668BD8 && k_sceRudpPollCreate == 0x943D96EC && k_sceRudpPollDestroy == 0xC9ACBDF0 && k_sceRudpPollWait == 0x55918C7C && k_sceRudpRead == 0x30A9438E && k_sceRudpSetEventHandler == 0x396A24D6 && k_sceRudpSetOption == 0xBD87A5CA && k_sceRudpTerminate == 0x552B2D3E && k_sceRudpWrite == 0x69C9DE15 && k_sceScreenShotDisable == 0x50AE9FF9 && k_sceVoiceQoSConnect == 0xE0C5CEEE && k_sceVoiceQoSCreateLocalEndpoint == 0xAAB54BE4 && k_sceVoiceQoSCreateRemoteEndpoint == 0xBAB98727 && k_sceVoiceQoSDeleteLocalEndpoint == 0x68FABF6F && k_sceVoiceQoSDeleteRemoteEndpoint == 0xC2F2C771 && k_sceVoiceQoSDisconnect == 0x3C7A08B0 && k_sceVoiceQoSGetConnectionAttribute == 0xE81B8D44 && k_sceVoiceQoSGetLocalEndpointAttribute == 0xC981AB3B && k_sceVoiceQoSReadPacket == 0x2D613549 && k_sceVoiceQoSSetConnectionAttribute == 0xE757806F && k_sceVoiceQoSSetLocalEndpointAttribute == 0x540CEBA5 && k_sceVoiceQoSWritePacket == 0x2FE1F28F, "M9A.4 selected NID differs from the app-staging trap CFB-1 NID");
 
 #define X(name) { k_##name, #name, &import_##name },
-const VitoxSelectedImport kTable[] = { VITOX_SELECTED_IMPORTS(X) };
+const VitoxSelectedImport kTable[] = { VITOX_ALL_IMPORTS(X) };
 #undef X
 
 std::mutex g_stats_mutex;
@@ -310,6 +326,7 @@ void vitox_init_selected_libraries(EmuEnvState &emuenv) {
     // M9A.6: SceFiber (FiberState), SceAudiodec (AudiodecState); the other upstream LIBRARY_INITs are SceSharedFb, taihen - not linked
     import_library_init_SceFiber(emuenv);
     import_library_init_SceAudiodec(emuenv);
+    import_library_init_SceSharedFb(emuenv); // option 2
 }
 
 static std::map<int, uint32_t> g_last_nid; // M8D: per guest thread, the most recent import NID (shutdown diagnostics)
@@ -444,6 +461,10 @@ void vitox_import_stats_reset() {
 // guest: r0 is not written, upstream's "return 0" is not reached, and no guest instruction after the call executes.
 namespace {
 std::atomic<bool> g_trap_enabled{ false };
+// 0.3.2.6 (option 2, gentle failure): an unknown import logs once and returns 0, as upstream Vita3K, instead of stopping the
+// game; the diagnostic trap mode (config trap=1) keeps the hard stop
+std::atomic<bool> g_trap_soft{ false };
+std::atomic<unsigned> g_soft_hits{ 0 };
 std::mutex g_trap_mutex;
 std::vector<VitoxTrapRecord> g_traps;
 std::atomic<void (*)(const char *)> g_checkpoint{ nullptr };
@@ -451,6 +472,8 @@ std::atomic<void (*)(const char *)> g_checkpoint{ nullptr };
 
 void vitox_import_checkpoint_hook(void (*checkpoint)(const char *line)) { g_checkpoint = checkpoint; }
 
+void vitox_import_trap_soft(bool soft) { g_trap_soft = soft; }
+unsigned vitox_import_soft_hits() { return g_soft_hits.load(); }
 void vitox_import_trap_enable(bool on) {
     std::lock_guard<std::mutex> lock(g_trap_mutex);
     g_trap_enabled = on;
@@ -466,11 +489,237 @@ static const uint32_t k_upstream_not_found_nids[] = {
     0x49A97D5F, 0x9FB9277B, 0xBF2BBE1F, 0x9B3F2DCE, 0xD2871F1C, 0x69EE6FB3, 0x76C4807C, 0x88540CEC, 0x94E1305D, 0xCA742B97, 0x8095FDEF,
     // 0.1.1.0 (BOOT-4): the no-export NIDs of the Killzone Mercenary / WipEout 2048 / Sly Cooper / Project DIVA X eboots not listed above (scratchpad bring/*.tsv)
     0x33626E2C, 0x8FF68274, 0xB55CF0E3, 0xBEBAEF25, 0xD1858A78, 0xDDEB6C8C,
+    // 0.2.0.71: the no-export NIDs of the Ridge Racer eboot not listed above (scratchpad b2/noexport.txt)
+    0x46604AA3, 0x79A4283C, 0x8E47CFDC, 0xCCC99AF1, 0xD22CB2DE,
+    // 0.3.0.3: the no-export NIDs of MGS3.self not listed above (scratchpad b2/noexport.txt)
+    0x0ACFAC8C, 0x428056C9, 0x45CE4DB2, 0xE9DE2786,
+};
+
+// 0.2.0.72 explicit OFFLINE adaptation (documented semantic change, like sceNetCtlInetGetState in M9A.4N): the SceHttp request
+// path is not selected (it would open real connections). A game that fetches a file at boot stopped at the trap, so these
+// calls now fail with SCE_HTTP_ERROR_NETWORK - what the game gets on a console with no network. No traffic, nothing faked.
+static const uint32_t k_offline_http_nids[] = {
+    nid_of("sceHttpCreateConnectionWithURL"), nid_of("sceHttpCreateConnection"), nid_of("sceHttpCreateRequestWithURL"), nid_of("sceHttpCreateRequest"),
+    nid_of("sceHttpSendRequest"), nid_of("sceHttpReadData"), nid_of("sceHttpGetStatusCode"), nid_of("sceHttpGetResponseContentLength"),
+    nid_of("sceHttpGetAllResponseHeaders"), nid_of("sceHttpAddRequestHeader"),
 };
 
 bool vitox_import_trap(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, int thread_id) {
     if (!g_trap_enabled)
         return false;
+    // 0.2.0.73 explicit OFFLINE adaptation (user-approved 2026-11-13: "Yes go ahead"): the sceNetCheckDialog* exports stay
+    // UNSELECTED (M9A.5 deny list: upstream Init releases the adhoc host thread into sockets). Two games stopped here, so the
+    // calls are answered as on a console with no network: the dialog finishes at once as cancelled by the user. Only the
+    // local state below is touched - emuenv.netctl / emuenv.common_dialog are not, and nothing is sent.
+    {
+        static std::atomic<int> netcheck_status{ 0 }; // SceCommonDialogStatus: 0 NONE, 2 FINISHED
+        static std::atomic<bool> netcheck_logged{ false };
+        const bool is_init = nid == 0xA38A4A0D, is_status = nid == nid_of("sceNetCheckDialogGetStatus"), is_result = nid == nid_of("sceNetCheckDialogGetResult");
+        const bool is_term = nid == nid_of("sceNetCheckDialogTerm"), is_abort = nid == nid_of("sceNetCheckDialogAbort");
+        const bool is_ps3 = nid == nid_of("sceNetCheckDialogGetPS3ConnectInfo"); // 0.3.0.3 (MGS HD): never connected
+        if (is_init || is_status || is_result || is_term || is_abort || is_ps3) {
+            uint32_t ret = 0;
+            if (is_ps3) {
+                ret = 0x80020411u; // SCE_COMMON_DIALOG_ERROR_NOT_IN_USE: no PS3 connection was made
+            } else if (is_init) {
+                netcheck_status = 2;
+                if (!netcheck_logged.exchange(true))
+                    LOG_WARN("Vitox offline: sceNetCheckDialogInit -> dialog finished as cancelled (no network); the export is not selected, no adhoc activation");
+            } else if (is_status) {
+                ret = static_cast<uint32_t>(netcheck_status.load());
+            } else if (is_result) {
+                if (netcheck_status.load() == 0) {
+                    ret = 0x80020411u; // SCE_COMMON_DIALOG_ERROR_NOT_IN_USE
+                } else if (const uint32_t out = read_reg(cpu, 0)) {
+                    uint32_t *r = Ptr<uint32_t>(out).get(emuenv.mem);
+                    r[0] = 1; // SceNetCheckDialogResult.result = SCE_COMMON_DIALOG_RESULT_USER_CANCELED
+                    r[1] = 0; // psnModeSucceeded = false
+                }
+            } else if (is_term) {
+                netcheck_status = 0;
+            }
+            write_reg(cpu, 0, ret);
+            return true; // handled: the guest continues (the caller writes nothing)
+        }
+    }
+    // 0.3.0.1 explicit HOST adaptation (documented semantic change, like the inert camera of 0.1.1.1): SceAudioIn stays
+    // UNSELECTED (upstream reads the host microphone through SDL, which Vitox does not have). LittleBigPlanet opens a voice
+    // port, so the calls are answered as a microphone that records silence: same argument checks and error codes as
+    // upstream, sceAudioInInput fills grain samples of S16 mono zeros and paces itself to grain/freq like a real capture.
+    // No host device is opened.
+    {
+        const bool is_adopt = nid == nid_of("sceAudioInGetAdopt"), is_status = nid == nid_of("sceAudioInGetStatus");
+        const bool is_input = nid == nid_of("sceAudioInInput"), is_open = nid == nid_of("sceAudioInOpenPort");
+        const bool is_release = nid == nid_of("sceAudioInReleasePort");
+        if (is_adopt || is_status || is_input || is_open || is_release) {
+            static std::mutex mic_m;
+            static bool mic_open = false;
+            static uint32_t mic_grain = 0, mic_freq = 16000;
+            static std::chrono::steady_clock::time_point mic_next{};
+            static std::atomic<bool> mic_logged{ false };
+            const uint32_t a0 = read_reg(cpu, 0), a1 = read_reg(cpu, 1), a2 = read_reg(cpu, 2), a3 = read_reg(cpu, 3);
+            uint32_t ret = 0;
+            std::chrono::steady_clock::time_point wait_until{};
+            {
+                std::lock_guard<std::mutex> lock(mic_m);
+                if (is_adopt) {
+                    ret = (a0 == 0 || a0 == 2) ? 1u : 0x80260104u; // INVALID_PORT_TYPE
+                } else if (is_status) {
+                    ret = a0 != 1 ? 0x8026010Bu : 0u; // INVALID_PARAMETER; 0 = not muted (0.3.0.3: as hardware; LittleBigPlanet polled ~4000/s while it read 1)
+                } else if (is_open) {
+                    // sceAudioInOpenPort(portType, grain, freq, param)
+                    if (mic_open) ret = 0x80260107u; // PORT_FULL
+                    else if (a3 != 0) ret = 0x80260106u; // INVALID_PORT_PARAM (only S16 mono)
+                    else if (a0 != 0 && a0 != 2) ret = 0x80260104u; // INVALID_PORT_TYPE
+                    else if (a0 == 0 && a2 != 16000) ret = 0x80260103u; // INVALID_SAMPLE_FREQ
+                    else if (a0 == 0 && a1 != 256 && a1 != 512) ret = 0x8026010Bu;
+                    else if (a0 == 2 && !((a2 == 16000 && (a1 == 256 || a1 == 512)) || (a2 == 48000 && (a1 == 768 || a1 == 1536)))) ret = 0x8026010Bu;
+                    else {
+                        mic_open = true;
+                        mic_grain = a1;
+                        mic_freq = a2;
+                        mic_next = std::chrono::steady_clock::now();
+                        ret = 0; // port id 0, as upstream
+                        if (!mic_logged.exchange(true))
+                            LOG_WARN("Vitox host: sceAudioInOpenPort type={} grain={} freq={} -> silent microphone (no host device)", a0, a1, a2);
+                    }
+                } else if (is_release) {
+                    if (!mic_open) ret = 0x80260109u; // NOT_OPENED
+                    else if (a0 != 0) ret = 0x80260106u;
+                    else mic_open = false;
+                } else { // is_input(port, destPtr)
+                    if (!mic_open) ret = 0x80260109u;
+                    else if (a0 != 0) ret = 0x80260106u;
+                    else if (!a1) ret = 0x80260105u; // INVALID_POINTER
+                    else {
+                        memset(Ptr<uint8_t>(a1).get(emuenv.mem), 0, mic_grain * 2);
+                        const auto now = std::chrono::steady_clock::now();
+                        if (mic_next < now - std::chrono::milliseconds(100))
+                            mic_next = now; // the game stopped reading for a while: no burst catch-up
+                        mic_next += std::chrono::microseconds(1000000ull * mic_grain / (mic_freq ? mic_freq : 16000));
+                        wait_until = mic_next;
+                    }
+                }
+            }
+            if (wait_until != std::chrono::steady_clock::time_point{})
+                std::this_thread::sleep_until(wait_until);
+            write_reg(cpu, 0, ret);
+            return true; // handled: the guest continues (the caller writes nothing)
+        }
+    }
+    // 0.3.0.2 explicit OFFLINE adaptation (same reasoning as the SceHttp answers of 0.2.0.72): the SceNet socket/epoll/resolver
+    // exports stay UNSELECTED (upstream opens real host sockets). LittleBigPlanet creates a P2P socket after its intro, so the
+    // calls are answered as on a Vita with no network: sockets/epolls/resolvers are local handles only, connect/send fail with
+    // ENETUNREACH, receive/accept/epoll wait return nothing (EAGAIN / 0 events, waiting at most 1 s when blocking), name
+    // resolution times out. No host socket is created and nothing is sent.
+    {
+        static const uint32_t k_sock[] = { nid_of("sceNetSocket"), nid_of("sceNetSocketClose"), nid_of("sceNetBind"), nid_of("sceNetListen"),
+            nid_of("sceNetConnect"), nid_of("sceNetAccept"), nid_of("sceNetSend"), nid_of("sceNetSendto"), nid_of("sceNetSendmsg"), nid_of("sceNetRecv"),
+            nid_of("sceNetRecvfrom"), nid_of("sceNetRecvmsg"), nid_of("sceNetSetsockopt"), nid_of("sceNetGetsockopt"), nid_of("sceNetShutdown"),
+            nid_of("sceNetSocketAbort"), nid_of("sceNetGetsockname"), nid_of("sceNetGetpeername"), nid_of("sceNetEpollCreate"),
+            nid_of("sceNetEpollControl"), nid_of("sceNetEpollWait"), nid_of("sceNetEpollWaitCB"), nid_of("sceNetEpollDestroy"), nid_of("sceNetEpollAbort"),
+            nid_of("sceNetResolverCreate"), nid_of("sceNetResolverDestroy"), nid_of("sceNetResolverStartNtoa"), nid_of("sceNetResolverStartAton"),
+            nid_of("sceNetResolverAbort") };
+        if (nid != 0 && std::find(std::begin(k_sock), std::end(k_sock), nid) != std::end(k_sock)) {
+            constexpr uint32_t K_NET_EBADF = 0x80410109u, K_NET_EAGAIN = 0x80410123u, K_NET_ENETUNREACH = 0x80410133u, K_NET_ENOTCONN = 0x80410139u;
+            constexpr uint32_t K_NET_RESOLVER_ETIMEDOUT = 0x804101E2u;
+            static std::mutex net_m;
+            static std::map<uint32_t, bool> socks; // id -> non-blocking
+            static std::set<uint32_t> epolls, resolvers;
+            static uint32_t next_sock = 0x31, next_epoll = 0x201, next_resolver = 0x301;
+            static std::set<uint32_t> seen;
+            const uint32_t a0 = read_reg(cpu, 0), a1 = read_reg(cpu, 1), a2 = read_reg(cpu, 2), a3 = read_reg(cpu, 3);
+            uint32_t ret = 0;
+            int wait_ms = 0;
+            const std::string_view nm = import_name(nid) ? import_name(nid) : "";
+            {
+                std::lock_guard<std::mutex> lock(net_m);
+                if (seen.insert(nid).second)
+                    LOG_WARN("Vitox offline: {} answered locally (no network, no host socket)", nm);
+                const auto sock = socks.find(a0);
+                const bool known = sock != socks.end();
+                if (nm == "sceNetSocket") {
+                    ret = next_sock++;
+                    socks[ret] = false;
+                } else if (nm == "sceNetSocketClose") {
+                    ret = socks.erase(a0) ? 0 : K_NET_EBADF;
+                } else if (nm == "sceNetEpollCreate") {
+                    ret = next_epoll++;
+                    epolls.insert(ret);
+                } else if (nm == "sceNetEpollDestroy") {
+                    ret = epolls.erase(a0) ? 0 : K_NET_EBADF;
+                } else if (nm == "sceNetEpollControl" || nm == "sceNetEpollAbort") {
+                    ret = epolls.count(a0) ? 0 : K_NET_EBADF;
+                } else if (nm == "sceNetEpollWait" || nm == "sceNetEpollWaitCB") {
+                    // (eid, events, maxevents, timeout us; -1 = forever): nothing ever becomes ready
+                    if (!epolls.count(a0)) ret = K_NET_EBADF;
+                    else {
+                        const int32_t t = static_cast<int32_t>(a3);
+                        wait_ms = (t < 0 || t >= 1000000) ? 1000 : t / 1000;
+                        ret = 0;
+                    }
+                } else if (nm == "sceNetResolverCreate") {
+                    ret = next_resolver++;
+                    resolvers.insert(ret);
+                } else if (nm == "sceNetResolverDestroy") {
+                    ret = resolvers.erase(a0) ? 0 : K_NET_EBADF;
+                } else if (nm == "sceNetResolverAbort") {
+                    ret = 0;
+                } else if (nm == "sceNetResolverStartNtoa" || nm == "sceNetResolverStartAton") {
+                    ret = K_NET_RESOLVER_ETIMEDOUT;
+                    wait_ms = 100;
+                } else if (!known) {
+                    ret = K_NET_EBADF;
+                } else if (nm == "sceNetSetsockopt") {
+                    // (sid, level, optname, optval, optlen): remember SO_NBIO so receives know whether to wait
+                    if (a1 == 0xFFFF && a2 == 0x1100 && a3 && Ptr<int32_t>(a3).valid(emuenv.mem))
+                        sock->second = *Ptr<int32_t>(a3).get(emuenv.mem) != 0;
+                    ret = 0;
+                } else if (nm == "sceNetGetsockopt") {
+                    if (a3 && Ptr<int32_t>(a3).valid(emuenv.mem))
+                        *Ptr<int32_t>(a3).get(emuenv.mem) = 0;
+                    ret = 0;
+                } else if (nm == "sceNetBind" || nm == "sceNetListen" || nm == "sceNetShutdown" || nm == "sceNetSocketAbort") {
+                    ret = 0;
+                } else if (nm == "sceNetConnect" || nm == "sceNetSend" || nm == "sceNetSendto" || nm == "sceNetSendmsg") {
+                    ret = K_NET_ENETUNREACH;
+                } else if (nm == "sceNetGetpeername") {
+                    ret = K_NET_ENOTCONN;
+                } else if (nm == "sceNetGetsockname") {
+                    // (sid, addr, addrlen): an unbound IPv4 address (SceNetSockaddrIn: len 16, family 2, all zero)
+                    if (a1 && Ptr<uint8_t>(a1).valid(emuenv.mem)) {
+                        uint8_t *s = Ptr<uint8_t>(a1).get(emuenv.mem);
+                        memset(s, 0, 16);
+                        s[0] = 16;
+                        s[1] = 2;
+                    }
+                    if (a2 && Ptr<uint32_t>(a2).valid(emuenv.mem))
+                        *Ptr<uint32_t>(a2).get(emuenv.mem) = 16;
+                    ret = 0;
+                } else { // Recv / Recvfrom / Recvmsg / Accept: nothing ever arrives
+                    const bool dontwait = (nm == "sceNetRecv" || nm == "sceNetRecvfrom") ? (a3 & 0x80) != 0 : nm == "sceNetRecvmsg" ? (a2 & 0x80) != 0 : false;
+                    if (!sock->second && !dontwait)
+                        wait_ms = 1000;
+                    ret = K_NET_EAGAIN;
+                }
+            }
+            if (wait_ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            write_reg(cpu, 0, ret);
+            return true; // handled: the guest continues (the caller writes nothing)
+        }
+    }
+    if (std::find(std::begin(k_offline_http_nids), std::end(k_offline_http_nids), nid) != std::end(k_offline_http_nids) && nid != 0) {
+        static std::mutex seen_m;
+        static std::set<uint32_t> seen;
+        {
+            std::lock_guard<std::mutex> lock(seen_m);
+            if (seen.insert(nid).second)
+                LOG_WARN("Vitox offline: {} -> SCE_HTTP_ERROR_NETWORK (0x80431063), no connection is made", import_name(nid));
+        }
+        write_reg(cpu, 0, 0x80431063u);
+        return true; // handled: the guest continues with the error (the caller writes nothing)
+    }
     if (std::find(std::begin(k_upstream_not_found_nids), std::end(k_upstream_not_found_nids), nid) != std::end(k_upstream_not_found_nids)) {
         static std::mutex seen_m;
         static std::set<uint32_t> seen;
@@ -479,6 +728,23 @@ bool vitox_import_trap(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, int thr
             LOG_WARN("Vitox [UGA-3] NID 0x{:08X} has no Vita3K export: upstream's not-found path (r0 = 0), as Vita3K", nid);
         return false;
     }
+    if (g_trap_soft) {
+        static std::mutex soft_m;
+        static std::set<uint32_t> soft_seen;
+        bool first_time = false;
+        {
+            std::lock_guard<std::mutex> lock(soft_m);
+            first_time = soft_seen.insert(nid).second;
+        }
+        g_soft_hits++;
+        if (first_time) {
+            const ThreadStateRef t = emuenv.kernel.get_thread(thread_id);
+            LOG_WARN("Vitox gentle: guest called NID 0x{:08X} {} - not routed, returns 0 as upstream Vita3K | thread {} '{}' pc 0x{:08X} lr 0x{:08X}", nid,
+                import_name(nid) ? import_name(nid) : "?", thread_id, t ? t->name : "?", read_pc(cpu), read_lr(cpu));
+        }
+        write_reg(cpu, 0, 0);
+        return true; // handled (r0 = 0)
+    }
     VitoxTrapRecord rec{};
     rec.nid = nid;
     rec.pc = read_pc(cpu);
@@ -486,9 +752,9 @@ bool vitox_import_trap(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, int thr
     rec.thread_id = thread_id;
     const auto b = emuenv.kernel.func_binding_infos.find(nid);
     rec.library_nid = b != emuenv.kernel.func_binding_infos.end() ? b->second.library_nid : 0;
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
     if (thread)
-        snprintf(rec.thread_name, sizeof(rec.thread_name), "%s", thread->name.c_str());
+        snprintf(rec.thread_name, sizeof(rec.thread_name), "%s", thread->name);
     bool first = false;
     {
         std::lock_guard<std::mutex> lock(g_trap_mutex);
@@ -523,4 +789,80 @@ unsigned vitox_import_traps(VitoxTrapRecord *out, unsigned max) {
         out[n++] = t;
     }
     return n;
+}
+
+#include <windows.h>
+extern int vitox_texdiag_mode;
+// ---- 0.2.0.37 PERF DIAGNOSTIC: time guest threads spend inside HLE imports ----
+#include <map>
+#include <mutex>
+#include <vector>
+void vitox_import_time(EmuEnvState &emuenv, uint32_t nid, int thread_id, double ms) {
+    if (vitox_texdiag_mode != 25) // 0.2.0.40: only in texdiag mode 25 (a mutex per import call costs)
+        return;
+    static std::mutex m;
+    static std::map<std::pair<int, uint32_t>, std::pair<double, uint32_t>> acc; // (tid, nid) -> (ms, calls)
+    static std::map<int, unsigned long> host_tid; // guest tid -> host thread id (matches "vitox perf threads")
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::lock_guard<std::mutex> lock(m);
+    host_tid[thread_id] = GetCurrentThreadId();
+    auto &a = acc[{ thread_id, nid }];
+    a.first += ms;
+    a.second++;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next)
+        return;
+    next = now + std::chrono::seconds(5);
+    std::map<int, std::vector<std::pair<double, std::pair<uint32_t, uint32_t>>>> per;
+    for (const auto &[k, v] : acc)
+        if (v.first >= 1.0)
+            per[k.first].push_back({ v.first, { k.second, v.second } });
+    for (auto &[tid, list] : per) {
+        std::sort(list.begin(), list.end(), std::greater<>());
+        std::string name;
+        if (const ThreadStateRef t = emuenv.kernel.get_thread(tid))
+            name = t->name;
+        double tot = 0;
+        uint32_t calls = 0;
+        for (const auto &x : list)
+            tot += x.first, calls += x.second.second;
+        std::string r = fmt::format(" host {} total {:.0f}ms/{} |", host_tid[tid], tot, calls);
+        for (size_t i = 0; i < list.size() && i < 5; i++)
+            r += fmt::format(" {}={:.0f}ms/{}", import_name(list[i].second.first), list[i].first, list[i].second.second);
+        LOG_INFO("Vitox importtime 5s tid {} '{}':{}", tid, name, r);
+    }
+    acc.clear();
+}
+
+// ---- 0.2.0.39 PERF: sceKernelDelayThread precision ----
+// Histogram of requested delays (logged every 5 s) and, in texdiag mode 23, a high-resolution waitable timer for short
+// delays: the condition-variable wait Vita3K uses wakes on ~1 ms boundaries, so a 100 us poll took ~1.5 ms.
+extern int vitox_texdiag_mode;
+bool vitox_delay_thread_hook(uint32_t us) {
+    static std::atomic<uint32_t> b[6];
+    static std::atomic<int64_t> next{ 0 };
+    b[us <= 100 ? 0 : us <= 300 ? 1 : us <= 1000 ? 2 : us <= 2000 ? 3 : us <= 10000 ? 4 : 5]++;
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t n = next.load();
+    if (now >= n && next.compare_exchange_strong(n, now + 5))
+        LOG_INFO("Vitox delaythread 5s: <=100us {} | <=300us {} | <=1ms {} | <=2ms {} | <=10ms {} | >10ms {}", b[0].exchange(0), b[1].exchange(0), b[2].exchange(0), b[3].exchange(0), b[4].exchange(0), b[5].exchange(0));
+    if (vitox_texdiag_mode == 24 || us >= 4000) // 0.2.0.40: default on (Killzone 2x: 12% late frames -> 0); mode 24 = upstream wait
+        return false;
+    extern bool vitox_fps60_mode;
+    if ((vitox_fps60_mode || vitox_texdiag_mode == 27) && us <= 300) { // 0.2.0.45 PERF TEST: spin (yielding) for very short delays; the high-resolution
+        // timer still took ~0.9 ms for a 100 us request on the console
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+        while (std::chrono::steady_clock::now() < until)
+            SwitchToThread();
+        return true;
+    }
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    if (!timer)
+        return false;
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(us) * 10;
+    if (!SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0))
+        return false;
+    WaitForSingleObject(timer, INFINITE);
+    return true;
 }

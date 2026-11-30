@@ -10,7 +10,10 @@
 #include <config/state.h>
 #include <cpu/disasm/functions.h> // 0.0.24.63: standalone disassembler (diagnostic)
 #include <cpu/disasm/state.h>
-#include <cpu/functions.h> // M8D: read_pc/read_lr (shutdown diagnostics)
+#include <gxm/functions.h> // upstream-sync: init_compat_mask
+extern "C" bool vitox_gpu_readback_game; // 0.3.2.4 option 3 (m7b6_context.cpp)
+extern "C" bool vitox_mask_emulation_off = false; // 0.3.3.2 DIAGNOSTIC: texdiag 35 (read by VKState::init in vk_renderer.cpp)
+#include <vitox_cpu_compat.h> // upstream-sync: was <cpu/functions.h> // M8D: read_pc/read_lr (shutdown diagnostics)
 #include <ctrl/functions.h> // M8B.2: refresh_controllers (the frontend's job in Vita3K)
 #include <ctrl/state.h>
 #include <dialog/state.h>             // M8F.2A
@@ -32,6 +35,10 @@
 #include <display/state.h> // 0.0.24.54: viewport for the touch cursor
 #include <emuenv/state.h>
 #include <touch/state.h>   // 0.0.24.54: mouse-as-touch fields
+#include <touch/functions.h> // 0.3.1.0: handle_touchpad_event / set_rear_touchscreen (DS4 bridge touchpad)
+#include <motion/event_handler.h> // 0.3.1.0: handle_motion_event (DS4 bridge gyro / accelerometer)
+// defined for every platform in the REAL touch.cpp, declared in touch/functions.h only under __ANDROID__
+void set_rear_touchscreen(TouchState &state, bool is_back);
 #include <audio/state.h> // M9A.4R: AudioState::init
 #include <ngs/state.h>   // M9A.7: ngs::init / ngs::deinit (upstream app_init order)
 #include <vitox_xaudio2_audio.h> // M9A.5: soak counters
@@ -74,6 +81,9 @@
 
 #include <algorithm>
 #include <atomic>
+extern std::atomic<int> g_vitox_fps60_request; // 0.2.0.46 (defined with vitox_launcher_set_frame_rate_60)
+extern bool vitox_fps60_mode;
+extern "C" void vitox_host_live_press(uint32_t bits, int hold_ms); // 0.3.0.7 DIAGNOSTIC (VitoxM2 host_input.cpp)
 #include <cmath>
 #include <unordered_map>
 #include <chrono>
@@ -81,7 +91,13 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+extern int vitox_texdiag_mode; // 0.2.0.2 DIAGNOSTIC, defined in m9a6_texture_cache.cpp
+extern std::string vitox_texdump_path; // 0.2.0.3 DIAGNOSTIC (mode 3), same file
+#include <atomic>
+extern std::atomic<int> vitox_scene_diag_frames; // 0.2.0.55 DIAGNOSTIC (m6c_transfer.cpp): scene log + surface dump window
+extern std::string vitox_surfdump_path; // 0.2.0.55 DIAGNOSTIC, same file
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -150,7 +166,84 @@ void stick_overlay(VitoxOverlayTick *out) {
     else
         *out = VitoxOverlayTick{};
 }
-const VitoxHostInput k_stick_host{ &stick_read, &stick_name, &stick_generation, &stick_touch_cursor, &stick_overlay };
+bool stick_extra(unsigned slot, VitoxPadExtra *out) { return g_stick_real && g_stick_real->extra && g_stick_real->extra(slot, out); }
+const VitoxHostInput k_stick_host{ &stick_read, &stick_name, &stick_generation, &stick_touch_cursor, &stick_overlay, &stick_extra };
+
+// 0.3.1.0 DS4 bridge: the host's DS4 slot (touchpad + motion, compat/vitox_host_input.h VitoxPadExtra) turned into the
+// SDL3 gamepad events Vita3K's frontend would send, handed to the REAL handlers: handle_touchpad_event (+
+// set_rear_touchscreen for the rear panel) and handle_motion_event. Called from the launcher's host loop.
+struct Ds4Feed {
+    bool down[2] = { false, false };
+    uint8_t id[2] = { 0, 0 };
+    bool rear = false;
+    uint64_t sensor_us = 0;
+    uint64_t touches = 0, samples = 0;
+
+    void touch_event(EmuEnvState &emuenv, SDL_EventType type, int finger, float x, float y) {
+        SDL_GamepadTouchpadEvent ev{};
+        ev.type = type;
+        ev.which = VITOX_HOST_DS4_SLOT + 1;
+        ev.touchpad = 0;
+        ev.finger = finger;
+        ev.x = std::clamp(x, 0.0f, 1.0f);
+        ev.y = std::clamp(y, 0.0f, 1.0f);
+        ev.pressure = type == SDL_EVENT_GAMEPAD_TOUCHPAD_UP ? 0.0f : 1.0f;
+        handle_touchpad_event(emuenv.touch, ev);
+    }
+    void lift_all(EmuEnvState &emuenv) {
+        for (int i = 0; i < 2; ++i)
+            if (down[i]) {
+                touch_event(emuenv, SDL_EVENT_GAMEPAD_TOUCHPAD_UP, i, 0, 0);
+                down[i] = false;
+            }
+    }
+    void tick(EmuEnvState &emuenv, const VitoxHostInput *host) {
+        VitoxPadExtra x{};
+        const bool have = host && host->extra && host->extra(VITOX_HOST_DS4_SLOT, &x);
+        // touchpad: diff the two finger slots against the last call
+        const bool touch_ok = have && (x.caps & 2u);
+        if (touch_ok && x.rear != rear) {
+            lift_all(emuenv); // the fingers move to the other panel: up on this one, down on the other
+            rear = x.rear;
+            set_rear_touchscreen(emuenv.touch, rear);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const bool now = touch_ok && x.touch[i].down;
+            if (down[i] && (!now || x.touch[i].id != id[i])) {
+                touch_event(emuenv, SDL_EVENT_GAMEPAD_TOUCHPAD_UP, i, x.touch[i].x, x.touch[i].y);
+                down[i] = false;
+            }
+            if (now && !down[i]) {
+                touch_event(emuenv, SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN, i, x.touch[i].x, x.touch[i].y);
+                down[i] = true;
+                id[i] = x.touch[i].id;
+                ++touches;
+            } else if (now) {
+                touch_event(emuenv, SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION, i, x.touch[i].x, x.touch[i].y);
+            }
+        }
+        if (!touch_ok && rear) {
+            rear = false;
+            set_rear_touchscreen(emuenv.touch, false);
+        }
+        // motion: one accelerometer + one gyroscope event per new sample (handle_motion_event checks is_sampling and
+        // ctrl.has_motion_support itself)
+        if (have && (x.caps & 1u) && x.sensor_us != sensor_us) {
+            sensor_us = x.sensor_us;
+            SDL_GamepadSensorEvent ev{};
+            ev.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+            ev.which = VITOX_HOST_DS4_SLOT + 1;
+            ev.sensor_timestamp = x.sensor_us * 1000ull; // ns
+            ev.sensor = SDL_SENSOR_ACCEL;
+            std::memcpy(ev.data, x.accel, sizeof(ev.data));
+            handle_motion_event(emuenv, SDL_SENSOR_ACCEL, ev);
+            ev.sensor = SDL_SENSOR_GYRO;
+            std::memcpy(ev.data, x.gyro, sizeof(ev.data));
+            handle_motion_event(emuenv, SDL_SENSOR_GYRO, ev);
+            ++samples;
+        }
+    }
+};
 
 void count_import(uint32_t nid) {
     if (!nid)
@@ -290,6 +383,220 @@ public:
 private:
     const vitox::ExternalPresenter &p;
 };
+
+// 0.3.3.24 (Return to Launcher took 10 s and leaked the session): the synced kernel's exit_delete() only asks a thread to end
+// itself the next time it checks, so threads waiting on a sync object never ended (19 left in Gravity Rush). remove() is what
+// upstream's KernelState::remove_threads uses: it wakes a waiting thread with THREAD_STOPPED and stops a running one. Done
+// without kernel.mutex held (as upstream), in a few passes for threads created meanwhile.
+static void vitox_remove_guest_threads(KernelState &kernel) {
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<ThreadStateRef> all;
+        {
+            const std::lock_guard<std::mutex> lock(kernel.mutex);
+            for (auto &[_, t] : kernel.threads)
+                all.push_back(t);
+        }
+        if (all.empty())
+            return;
+        for (auto &t : all)
+            t->remove();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+// 0.2.0.60 PERF DIAGNOSTIC (texdiag 25 only): instruction-pointer samples of the busiest thread. A sampler thread
+// suspends that thread every ~2 ms and records where it is: an address inside this executable (as an RVA, symbolized
+// on the PC), or elsewhere (JIT code, system DLLs) together with the first return address into this executable found
+// on its stack. Reported with each "vitox perf threads" line.
+static std::atomic<DWORD> vitox_prof_tid{ 0 };
+static std::mutex vitox_prof_m;
+static std::map<uint32_t, uint32_t> vitox_prof_exe, vitox_prof_caller; // RVA -> samples
+static std::map<uint64_t, uint32_t> vitox_prof_other; // allocation base -> samples
+static uint32_t vitox_prof_total = 0;
+static void vitox_prof_thread() {
+    using OpenThr = HANDLE(WINAPI *)(DWORD, BOOL, DWORD);
+    using ThrFn = DWORD(WINAPI *)(HANDLE);
+    using GetCtx = BOOL(WINAPI *)(HANDLE, LPCONTEXT);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    const OpenThr open_thr = k32 ? reinterpret_cast<OpenThr>(GetProcAddress(k32, "OpenThread")) : nullptr;
+    const ThrFn suspend = k32 ? reinterpret_cast<ThrFn>(GetProcAddress(k32, "SuspendThread")) : nullptr;
+    const ThrFn resume = k32 ? reinterpret_cast<ThrFn>(GetProcAddress(k32, "ResumeThread")) : nullptr;
+    const GetCtx get_ctx = k32 ? reinterpret_cast<GetCtx>(GetProcAddress(k32, "GetThreadContext")) : nullptr;
+    if (!open_thr || !suspend || !resume || !get_ctx)
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+    const uintptr_t size = nt->OptionalHeader.SizeOfImage;
+    DWORD cur = 0;
+    HANDLE h = nullptr;
+    for (;;) {
+        Sleep(2);
+        const DWORD tid = vitox_prof_tid.load(std::memory_order_relaxed);
+        if (tid != cur) {
+            if (h)
+                CloseHandle(h);
+            h = tid ? open_thr(0x0002 | 0x0008 | 0x0040 /*SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION*/, FALSE, tid) : nullptr;
+            cur = tid;
+        }
+        if (!h || tid == GetCurrentThreadId())
+            continue;
+        if (suspend(h) == static_cast<DWORD>(-1))
+            continue;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        uintptr_t rip = 0, caller = 0;
+        if (get_ctx(h, &ctx)) {
+            rip = ctx.Rip;
+            if (rip - base >= size) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                const uintptr_t sp = ctx.Rsp;
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(sp), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+                    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    for (uintptr_t a = sp; a + 8 <= end && a < sp + 4096; a += 8) {
+                        const uintptr_t v = *reinterpret_cast<const uintptr_t *>(a);
+                        if (v - base - 0x1000 < size - 0x1000) {
+                            caller = v;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        resume(h);
+        if (!rip)
+            continue;
+        const std::lock_guard<std::mutex> lock(vitox_prof_m);
+        vitox_prof_total++;
+        if (rip - base < size) {
+            vitox_prof_exe[static_cast<uint32_t>(rip - base)]++;
+        } else {
+            vitox_prof_other[static_cast<uint64_t>(rip) & ~uint64_t{ 0xF }]++; // 0.3.3.16: exact address (16-byte bucket), resolved to module+RVA in the report
+            if (caller)
+                vitox_prof_caller[static_cast<uint32_t>(caller - base)]++;
+        }
+    }
+}
+static std::string vitox_prof_report(DWORD busiest) {
+    static bool started = false;
+    if (!started) {
+        started = true;
+        std::thread(vitox_prof_thread).detach();
+    }
+    vitox_prof_tid = busiest;
+    const std::lock_guard<std::mutex> lock(vitox_prof_m);
+    const auto top = [](const auto &m, size_t n) {
+        std::vector<std::pair<uint32_t, uint64_t>> v;
+        for (const auto &e : m)
+            v.emplace_back(e.second, static_cast<uint64_t>(e.first));
+        std::sort(v.begin(), v.end(), std::greater<>());
+        std::string r;
+        for (size_t i = 0; i < v.size() && i < n; i++)
+            r += fmt::format(" {:X}={}", v[i].second, v[i].first);
+        return r;
+    };
+    std::string other;
+    { // 0.3.3.16: top foreign addresses as module!RVA (e.g. vulkan_dzn.dll, symbolized on the PC)
+        std::vector<std::pair<uint32_t, uint64_t>> v;
+        for (const auto &e : vitox_prof_other)
+            v.emplace_back(e.second, e.first);
+        std::sort(v.begin(), v.end(), std::greater<>());
+        for (size_t i = 0; i < v.size() && i < 25; i++) {
+            HMODULE mod = nullptr;
+            wchar_t path[MAX_PATH] = L"?";
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(v[i].second), &mod))
+                GetModuleFileNameW(mod, path, MAX_PATH);
+            const wchar_t *name = wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path;
+            char nb[96];
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, nb, sizeof(nb), nullptr, nullptr);
+            other += fmt::format(" {}!{:X}={}", nb, mod ? v[i].second - reinterpret_cast<uint64_t>(mod) : v[i].second, v[i].first);
+        }
+    }
+    std::string r = fmt::format("samples {} | exe:{} | other:{} | caller:{}", vitox_prof_total, top(vitox_prof_exe, 60), other, top(vitox_prof_caller, 40));
+    vitox_prof_exe.clear();
+    vitox_prof_other.clear();
+    vitox_prof_caller.clear();
+    vitox_prof_total = 0;
+    return r;
+}
+
+// 0.2.0.34 PERF DIAGNOSTIC: per-thread CPU use of this process over the last status interval (top threads), from
+// NtQuerySystemInformation(SystemProcessInformation) resolved at run time; names from GetThreadDescription when set.
+static std::string vitox_thread_cpu_report() {
+    struct VxThread { LARGE_INTEGER kt, ut, ct; ULONG wait; PVOID start; HANDLE pid, tid; LONG prio, bprio; ULONG cs, state, reason; };
+    struct VxStr { USHORT len, max; PWSTR buf; };
+    struct VxProc { ULONG next, nthreads; BYTE pad1[48]; VxStr name; LONG bprio; HANDLE pid; BYTE pad2[168]; };
+    static_assert(sizeof(VxThread) == 80, "thread info layout");
+    static_assert(offsetof(VxProc, pid) == 80, "process info layout");
+    static_assert(sizeof(VxProc) == 256, "process info size");
+    using NtQsi = LONG(WINAPI *)(ULONG, PVOID, ULONG, PULONG);
+    using GetDesc = HRESULT(WINAPI *)(HANDLE, PWSTR *);
+    using OpenThr = HANDLE(WINAPI *)(DWORD, BOOL, DWORD);
+    static NtQsi qsi = reinterpret_cast<NtQsi>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    static HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    static GetDesc get_desc = k32 ? reinterpret_cast<GetDesc>(GetProcAddress(k32, "GetThreadDescription")) : nullptr;
+    static OpenThr open_thr = k32 ? reinterpret_cast<OpenThr>(GetProcAddress(k32, "OpenThread")) : nullptr;
+    static std::map<DWORD, uint64_t> prev;
+    static auto prev_t = std::chrono::steady_clock::now();
+    if (!qsi)
+        return "no NtQuerySystemInformation";
+    static std::vector<uint8_t> buf(1u << 20);
+    ULONG need = 0;
+    LONG st;
+    while ((st = qsi(5, buf.data(), static_cast<ULONG>(buf.size()), &need)) == static_cast<LONG>(0xC0000004))
+        buf.resize(std::max<size_t>(buf.size() * 2, need + 65536));
+    if (st < 0)
+        return fmt::format("query failed 0x{:08X}", static_cast<uint32_t>(st));
+    const auto now = std::chrono::steady_clock::now();
+    const double wall100ns = std::chrono::duration<double>(now - prev_t).count() * 1e7;
+    prev_t = now;
+    const DWORD me = GetCurrentProcessId();
+    std::vector<std::pair<double, DWORD>> use;
+    std::map<DWORD, uint64_t> cur;
+    for (size_t off = 0;;) {
+        const VxProc *pr = reinterpret_cast<const VxProc *>(buf.data() + off);
+        if (static_cast<DWORD>(reinterpret_cast<uintptr_t>(pr->pid)) == me) {
+            const VxThread *th = reinterpret_cast<const VxThread *>(pr + 1);
+            for (ULONG i = 0; i < pr->nthreads; i++) {
+                const DWORD tid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(th[i].tid));
+                const uint64_t t = static_cast<uint64_t>(th[i].kt.QuadPart + th[i].ut.QuadPart);
+                cur[tid] = t;
+                const auto it = prev.find(tid);
+                if (it != prev.end() && wall100ns > 0)
+                    use.emplace_back(100.0 * static_cast<double>(t - it->second) / wall100ns, tid);
+            }
+            break;
+        }
+        if (!pr->next)
+            break;
+        off += pr->next;
+    }
+    prev.swap(cur);
+    std::sort(use.begin(), use.end(), std::greater<>());
+    std::string r;
+    double total = 0;
+    for (const auto &u : use)
+        total += u.first;
+    r = fmt::format("total {:.0f}% of one core |", total);
+    if (vitox_texdiag_mode == 25 && !use.empty()) // 0.2.0.60 PERF DIAGNOSTIC: where the busiest thread of this interval is
+        LOG_INFO("Vitox prof tid {}: {}", use[0].second, vitox_prof_report(use[0].second));
+    for (size_t i = 0; i < use.size() && i < 8; i++) {
+        std::string name;
+        if (get_desc && open_thr) {
+            if (HANDLE h = open_thr(0x0800 /*THREAD_QUERY_LIMITED_INFORMATION*/, FALSE, use[i].second)) {
+                PWSTR d = nullptr;
+                if (SUCCEEDED(get_desc(h, &d)) && d) {
+                    for (const wchar_t *c = d; *c && name.size() < 24; c++)
+                        name += static_cast<char>(*c < 128 ? *c : '?');
+                    LocalFree(d);
+                }
+                CloseHandle(h);
+            }
+        }
+        r += fmt::format(" {}{}{}={:.0f}%", use[i].second, name.empty() ? "" : ":", name, use[i].first);
+    }
+    return r;
+}
 
 volatile long *dzn_pso_failures() {
     HMODULE dzn = GetModuleHandleW(L"vulkan_dzn.dll");
@@ -980,7 +1287,6 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     emuenv->config_path = ls;
     emuenv->log_path = ls / "log";
     emuenv->cache_path = ls / "cache";
-    vitox_xaudio2_dump_begin(ls.wstring()); // 0.1.1.3 DIAGNOSTIC: boot buzz
     {
         // 0.1.1.4: the 40-lines-per-NID import log budget is per game session (a previous game used it up before)
         std::lock_guard<std::mutex> lock(g_import_note_m);
@@ -1005,14 +1311,48 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     vitox_set_external_presenter(presenter);
     vitox_xp_set_variant(VitoxXpVariant::P_Production);
     VitoxFrameHost frame_host(*presenter);
+    {
+        // 0.3.3.2 DIAGNOSTIC: texdiag 35 = GXM mask emulation (upstream ea14eb2a) off; VKState::init reads it, so it must be
+        // known before renderer::init (0.3.2.9 cleared it after init: the render passes and layouts no longer matched)
+        int m = 0;
+        if (std::ifstream mf(cfg_root / "vitox-texdiag.txt"); (mf >> m) && m == 35)
+            vitox_mask_emulation_off = true;
+    }
     const bool rinit = ok && renderer::init(frame_host, emuenv->renderer, renderer::Backend::Vulkan, emuenv->cfg, emuenv->get_root_paths());
     bool late = false;
     if (rinit) {
+        int vitox_mask_mode = 0;
+        if (std::ifstream mf(cfg_root / "vitox-texdiag.txt"); (mf >> vitox_mask_mode) && vitox_mask_mode == 35) {
+            // 0.3.2.9 DIAGNOSTIC: GXM mask emulation off (upstream ea14eb2a), before late_init loads the shader cache;
+            // its shaders differ, so they get their own cache files
+            emuenv->renderer->shader_version += "nm"; // 0.3.3.2: use_mask_bit is cleared in VKState::init (vitox_mask_emulation_off)
+            out("vitox texdiag 35: GXM mask emulation OFF for this session (shader cache '{}')", emuenv->renderer->shader_version);
+        } else if (vitox_mask_mode == 33 || vitox_mask_mode == 29 || vitox_mask_mode == 24 || vitox_mask_mode == 41 || (vitox_mask_mode >= 44 && vitox_mask_mode <= 46) || vitox_mask_mode == 52 || vitox_mask_mode == 53) { // 0.3.2.9 DIAGNOSTIC: shaders translated differently get their own cache
+            emuenv->renderer->shader_version += vitox_mask_mode == 33 ? "r33" : vitox_mask_mode == 29 ? "s29" : vitox_mask_mode == 41 ? "p41" : vitox_mask_mode >= 44 ? ("t" + std::to_string(vitox_mask_mode)) : std::string("c24"); // 0.3.3.2: 41 = Vita3K-Plus shader ports off
+            out("vitox texdiag 33: EXTERNAL repeat mode as before upstream 6f8e4e23 (shader cache '{}')", emuenv->renderer->shader_version);
+        }
         emuenv->renderer->late_init(emuenv->cfg, title_id, emuenv->mem);
         const bool need_page_table = emuenv->renderer->mapping_method == MappingMethod::PageTable || emuenv->renderer->mapping_method == MappingMethod::NativeBuffer;
         late = init(emuenv->mem, need_page_table);
         // 0.0.27.0: the user's internal resolution (Settings > Graphics) for this session
         emuenv->cfg.current_config.resolution_multiplier = vitox_launcher_resolution_multiplier();
+        { // 0.2.0.32 TEST: harness texdiag file "<mode> <multiplier>" overrides the resolution for this session only
+            std::ifstream tf(cfg_root / "vitox-texdiag.txt");
+            int m = 0;
+            float r = 0;
+            int fps = 0;
+            if ((tf >> m >> r) && r >= 1.0f && r <= 4.0f) {
+                emuenv->cfg.current_config.resolution_multiplier = r;
+                out("vitox graphics: TEST resolution override {:.1f}x from vitox-texdiag.txt", r);
+            }
+            if ((tf >> fps) && fps == 60) // 0.2.0.41 TEST: third token 60 = the 60 FPS mode for this session
+                g_vitox_fps60_request.store(1);
+        }
+        { // 0.2.0.46: the game's own "Frame Rate" setting (game menu), or the test override above
+            vitox_fps60_mode = g_vitox_fps60_request.exchange(0) != 0;
+            emuenv->display.vblank_rate = vitox_fps60_mode ? 120 : 60; // upstream-sync: the vblank-rate setting replaced fps_hack (120 Hz = 2-vblank games at 60 FPS)
+            out("vitox graphics: frame rate {}", vitox_fps60_mode ? "60 FPS mode (FPS hack, precise short delays, early flip)" : "game default");
+        }
         emuenv->cfg.resolution_multiplier = emuenv->cfg.current_config.resolution_multiplier;
         const auto &cc = emuenv->cfg.current_config;
         auto &rs = *emuenv->renderer;
@@ -1032,7 +1372,10 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
         // Rush crashed twice in the async compiler thread (PipelineCache::compile_pipeline, access violation on a host pointer).
         // 0.0.28.3: Settings > Shader Compilation decides for a library session (no_timeout); a direct run also honours async_pipelines=off
         const bool vitox_setting_async = vitox_launcher_async_pipelines();
-        const bool vitox_sync = config->no_timeout ? !vitox_setting_async : (config->sync_pipelines || !vitox_setting_async);
+        int vitox_td51 = 0; // 0.3.3.15 DIAGNOSTIC: texdiag 51 = synchronous pipeline compilation for this session
+        if (std::ifstream tf51(cfg_root / "vitox-texdiag.txt"); !(tf51 >> vitox_td51))
+            vitox_td51 = 0;
+        const bool vitox_sync = vitox_td51 == 51 || (config->no_timeout ? !vitox_setting_async : (config->sync_pipelines || !vitox_setting_async));
         rs.set_async_compilation(vitox_sync ? false : cc.async_pipeline_compilation);
         out("m9a6 pipelines: asynchronous compilation {} | pre-warm {} (Settings: async {}, pre-warm {}; {} session)",
             vitox_sync ? "OFF" : (cc.async_pipeline_compilation ? "on" : "off (config)"), vitox_launcher_pipeline_prewarm() ? "on" : "OFF",
@@ -1122,10 +1465,10 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 LOG_INFO("Vitox [M9A.6] TTY fd {}: {}", static_cast<int>(a0), text);
             }
         }
-        ::call_import(*emuenv, cpu, nid, thread_id);
+        const CallResult vitox_result = ::call_import(*emuenv, cpu, nid, thread_id); // upstream-sync: results are returned, not written
         // 0.0.24.59 (M9A.6 DIAGNOSTIC, read-only): imports that return a SCE error code, and every file/dir open with its
         // path and result - a game that silently stops loading usually got one of these (at most 40 lines per NID)
-        const uint32_t ret = read_reg(cpu, 0);
+        const uint32_t ret = vitox_result.count ? vitox_result.regs[0] : read_reg(cpu, 0);
         const char *nm = import_name(nid);
         const std::string_view name = nm ? nm : "";
         const bool is_open = name.find("Open") != std::string_view::npos && (name.starts_with("sceIo") || name.starts_with("_sceIo") || name.find("Fios") != std::string_view::npos);
@@ -1137,6 +1480,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             LOG_INFO("Vitox [M9A.6] import {} thread {} ({}, 0x{:X}, 0x{:X}, 0x{:X}) -> 0x{:08X}{}{}", name.empty() ? "?" : nm, thread_id, path.empty() ? fmt::format("0x{:X}", a0) : "'" + path + "'",
                 a1, a2, a3, ret, is_error ? " ERROR" : "", "");
         }
+        return vitox_result;
     };
     ok = r.renderer && emuenv->kernel.init(emuenv->mem, call_import, emuenv->cfg.current_config.cpu_opt);
     emuenv->io.title_id = title_id;
@@ -1165,6 +1509,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
         for (auto it = sfs::directory_iterator(s_vita_fs / "ux0" / "addcont" / emuenv->io.addcont, dlc_ec); !dlc_ec && it != sfs::directory_iterator(); it.increment(dlc_ec))
             ++dlc_count;
         out("m8a setup: addcont0: -> ux0:{} ({} DLC folder(s))", emuenv->io.device_paths.addcont0, dlc_count);
+        // 0.3.3.13: the LittleBigPlanet page-table workaround (0.3.1.9) was removed at the user's request (vitox_lbp_compat stays false)
     }
     out("m8a setup: KernelState::init -> {} | installed param.sfo via vfs: TITLE='{}' TITLE_ID='{}' -> {}", ok, sfo_title, sfo_id.c_str(), pf(r.sfo));
     cp("m9a4 cp 04 renderer+setup: renderer {} | KernelState::init {} | param.sfo {}", pf(r.renderer), ok, pf(r.sfo));
@@ -1271,12 +1616,18 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     emuenv->self_name = u8(sfs::path(emuenv->self_path).filename());
     if (config->exec_self[0])
         cp("vitox load_exec: relaunch main module app0:{} args '{}'", emuenv->self_path, config->exec_args);
-    const SceUID main_module_id = ok && r.sfo ? load_module(*emuenv, "app0:" + emuenv->self_path) : -1;
+    const SceUID main_module_id = ok && r.sfo ? load_module(*emuenv, "app0:" + emuenv->self_path, SCE_KERNEL_MODULE_FLAG_MAIN) : -1; // upstream-sync: MAIN = its start only links it
     snap("m8a_after_load");
-    ThreadStatePtr main_thread;
+    ThreadStateRef main_thread;
     std::chrono::steady_clock::time_point t_run;
     if (main_module_id >= 0) {
         const auto mod = emuenv->kernel.loaded_modules[main_module_id];
+        { // upstream-sync (late 2026): as upstream load_app_impl, the main module's start only links it
+            const ModuleStatus vitox_link = start_module(*emuenv, *mod);
+            if (!vitox_link)
+                out("m8a main module link failed: 0x{:08X}", static_cast<uint32_t>(vitox_link.error()));
+            emuenv->kernel.auth_id = mod->auth_id;
+        }
         const auto &info = mod->info;
         r.loaded = info.start_entry.address() != 0;
         out("m8a load_module('app0:eboot.bin') uid={} module='{}' start_entry=0x{:08X} -> {}", main_module_id, info.module_name, info.start_entry.address(),
@@ -1311,9 +1662,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 const bool present = p.load_from_app ? sfs::exists(s_app / "sce_module" / file, ec) : true; // vs0: load_module reports absence
                 SceUID uid = -1;
                 if (lle && present)
-                    uid = load_module(*emuenv, (p.load_from_app ? "app0:sce_module/" : "vs0:sys/external/") + file);
-                if (p.id != SCE_SYSMODULE_INVALID)
-                    emuenv->kernel.loaded_sysmodules[p.id] = {};
+                    uid = load_module(*emuenv, (p.load_from_app ? "app0:sce_module/" : "vs0:sys/external/") + file, SCE_KERNEL_MODULE_FLAG_PRELOAD);
                 const auto m = uid >= 0 ? emuenv->kernel.loaded_modules[uid] : nullptr;
                 out("m9a preload {}: lle={} {}{} present={} -> load_module uid={}{}{}", p.name, lle, p.load_from_app ? "app0:sce_module/" : "vs0:sys/external/", file, present, uid,
                     m ? fmt::format(" module='{}'", m->info.module_name) : std::string(), lle && present && uid < 0 ? " | FAILED (upstream logs and ignores)" : "");
@@ -1334,7 +1683,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 const bool stub = !a || v == 0xDEADBEEF;
                 stubbed += stub;
                 const char *nm = import_name(nid);
-                out("m9a4 var import: nid=0x{:08X} {} module_nid=0x{:08X} -> export 0x{:08X} first word 0x{:08X} -> {}", nid, nm ? nm : "?", vb.module_nid, a, v,
+                (void)vb;
+                out("m9a4 var import: nid=0x{:08X} {} -> export 0x{:08X} first word 0x{:08X} -> {}", nid, nm ? nm : "?", a, v,
                     stub ? "STUB (unresolved: 0xDEADBEEF stub value)" : "BOUND");
             }
             cp("m9a4 cp 08 var bindings: {} var import(s), bound={} stub={}", vars, vars - stubbed, stubbed);
@@ -1377,10 +1727,13 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                                   : " | STOP: the guest is not started (no fake success for unselected imports)");
         const bool runtime_gate = config->trap || config->fail_closed;
         vitox_import_trap_enable(runtime_gate);
+        vitox_import_trap_soft(runtime_gate && !config->trap); // 0.3.2.6: gentle failure unless the diagnostic trap mode is on
         cp("m9a4 cp 09 import inventory + gate: bound={} selected={} not selected={} (Vita3K-implemented={} stub={} absent={}) | runtime gate {} ({})",
             r.bound_imports, r.bound_imports - r.unsupported_imports, r.unsupported_imports, in_vita3k, stubs, absent, runtime_gate ? "ON" : "OFF",
             config->trap ? "trap" : config->fail_closed ? "fail-closed" : "none");
         if (r.loaded && (r.imports_supported || runtime_gate)) {
+            // upstream-sync (late 2026): the vblank thread creates the vblank event; it must run before any guest code
+            start_sync_thread(*emuenv);
             // M9A.2A: upstream run_app(): module_start of every loaded non-main module before the main thread, under the
             // fail-closed gate (a call to an unselected NID from a module_start traps like any other)
             bool module_trap = false;
@@ -1388,7 +1741,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 if (uid == main_module_id || module_trap)
                     continue;
                 cp("m9a4 cp 10 module_start begin '{}' (uid {}) start_entry=0x{:08X}", m->info.module_name, uid, m->info.start_entry.address());
-                const uint32_t sr = start_module(*emuenv, m->info);
+                const ModuleStatus vitox_ms = start_module(*emuenv, *m); // upstream-sync: KernelModule + std::expected status
+                const uint32_t sr = vitox_ms ? 0u : static_cast<uint32_t>(vitox_ms.error());
                 VitoxTrapRecord t;
                 module_trap = vitox_import_traps(&t, 1) != 0;
                 out("m9a module_start '{}' (uid {}) -> 0x{:08X}{}", m->info.module_name, uid, sr, module_trap ? " | TRAPPED: no further module_start, no main thread" : "");
@@ -1416,8 +1770,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                         emuenv->renderer->shaders_cache_hashs.size(), std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
                 }
             }
-            main_thread = module_trap ? ThreadStatePtr{} : emuenv->kernel.create_thread(emuenv->mem, emuenv->io.title_id.c_str(), info.start_entry, SCE_KERNEL_DEFAULT_PRIORITY_USER,
-                SCE_KERNEL_CPU_MASK_USER_ALL, SCE_KERNEL_STACK_SIZE_USER_MAIN, nullptr);
+            main_thread = module_trap ? ThreadStateRef{} : emuenv->kernel.create_thread(emuenv->mem, emuenv->io.title_id.c_str(), info.start_entry, SCE_KERNEL_DEFAULT_PRIORITY_USER,
+                SCE_KERNEL_CPU_MASK_USER_ALL, SCE_KERNEL_STACK_SIZE_USER_MAIN, 0);
             cp("m9a4 cp 12 before main thread start: module_trap={} main thread created={}{}", module_trap, main_thread != nullptr,
                 main_thread ? fmt::format(" id={} entry=0x{:08X}", main_thread->id, info.start_entry.address()) : std::string());
             if (main_thread) {
@@ -1442,9 +1796,9 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                     memcpy(Ptr<uint8_t>(arg_addr).get(emuenv->mem), buf.data(), buf.size());
                     arg_size = static_cast<SceSize>(buf.size());
                 }
-                const int sr = main_thread->start(arg_size, Ptr<void>(arg_addr), true);
+                gxm::init_compat_mask(*emuenv, main_thread->id); // upstream-sync: before the main thread runs (upstream run_app)
+                const int sr = main_thread->start(arg_size, Ptr<void>(arg_addr));
                 cp("m9a4 cp 13 main thread start returned: start={}", sr);
-                start_sync_thread(*emuenv);
                 renderer::start_render_thread(*emuenv->renderer, emuenv->display, emuenv->gxm, emuenv->mem, emuenv->cfg);
                 r.thread = sr >= 0;
                 out("m8a run: {} main thread id={} start={} | vblank + render threads started -> {}", title_id, main_thread->id, sr, pf(r.thread));
@@ -1583,12 +1937,51 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     if (r.thread) {
         auto next_status = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         bool cursor_was_active = false, cursor_was_pressed = false; // 0.0.24.54 touch cursor
+        Ds4Feed ds4_feed;                                           // 0.3.1.0 DS4 bridge touchpad + motion
         unsigned thread_dump_tick = 0; // 0.0.24.56 thread dump
         bool auto_touch_down = false; // 0.0.24.60 auto_touch
         std::vector<TouchSegment> touch_segments;
         if (config->auto_touch[0])
             vitox_parse_auto_touch(config->auto_touch, &touch_segments);
         unsigned auto_touch_taps = 0;
+        // 0.2.0.2 (DIAGNOSTIC, autonomous test runs): live taps from homebrewitox-tap.txt "<seq> <x> <y>" (Vita pixels,
+        // written by harness 0.1.35 `tap`), polled every 250 ms; a seq not seen before taps once for 200 ms. The seq present
+        // at session start is ignored, so an old file never taps.
+        const sfs::path live_tap_path = cfg_root / "vitox-tap.txt";
+        const auto read_live_tap = [&](long long &seq, float &x, float &y) {
+            std::ifstream f(live_tap_path);
+            return static_cast<bool>(f >> seq >> x >> y);
+        };
+        {
+            // 0.2.0.2 DIAGNOSTIC: texture cache experiment mode for this session (m9a6_texture_cache.cpp), default 0
+            std::ifstream tf(cfg_root / "vitox-texdiag.txt");
+            int mode = 0;
+            if (!(tf >> mode) || mode < 0 || mode > 53)
+                mode = 0;
+            vitox_texdiag_mode = mode;
+            if (mode == 38) { // 0.3.2.8 DIAGNOSTIC: the LittleBigPlanet page-table workaround off for this session
+                extern bool vitox_lbp_compat_off;
+                vitox_lbp_compat_off = true;
+                out("vitox texdiag 38: LBP page-table workaround OFF for this session");
+            }
+            if (mode == 40) { // 0.3.2.5: remote switch for option 3 (the per-game setting lives in LocalState, which the harness cannot write)
+                vitox_gpu_readback_game = true;
+                out("vitox texdiag 40: GPU readback ON for this session (option 3, experimental)");
+            }
+            vitox_surfdump_path = (ls / "texdump.bin").string(); // 0.2.0.55 DIAGNOSTIC: written on a live tap at (959, 543)
+            vitox_texdump_path = mode == 3 ? (ls / "texdump.bin").string() : std::string();
+            out("vitox texdiag: texture cache mode {} ({})", mode,
+                mode == 1 ? "re-upload on every bind" : mode == 2 ? "hash all mips" : mode == 3 ? "dump uploaded textures to texdump.bin" : mode == 4 ? "upstream lod_min (no level skip)" : mode == 5 ? "new surfaces magenta" : mode == 6 ? "PVRTC textures flat grey" : mode == 7 ? "synchronous rendering (EndScene waits)" : mode == 8 ? "upstream descriptor reuse" : mode == 9 ? "D3D12-aligned texture staging" : mode == 10 ? "no surface-cache textures" : mode == 11 ? "all textures flat 0x80" : mode == 12 ? "small textures never from surfaces" : mode == 13 ? "UV gradient textures" : mode == 14 ? "BC decoded on the CPU" : "default");
+        }
+        long long live_tap_seq = -1;
+        {
+            float ix, iy;
+            read_live_tap(live_tap_seq, ix, iy);
+        }
+        auto live_tap_next_poll = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point live_tap_until{};
+        bool live_tap_down = false;
+        float live_tap_x = 0, live_tap_y = 0;
         VitoxTrapRecord trap_probe;
         // 0.0.25.0: the Vitox quick menu (R3): the guest is paused while it is open (upstream's pause: kernel threads +
         // audio), the presenter repaints the last frame under it, and Return to Launcher stops the session as a host stop
@@ -1597,10 +1990,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             if (on == overlay_paused)
                 return;
             overlay_paused = on;
-            if (on)
-                emuenv->kernel.pause_threads();
-            else
-                emuenv->kernel.resume_threads();
+            emuenv->kernel.set_threads_paused(on); // upstream-sync: was pause_threads / resume_threads
             if (emuenv->audio.adapter)
                 emuenv->audio.switch_state(on);
             out("vitox overlay: guest {} after {:.1f} s", on ? "PAUSED (quick menu open)" : "RESUMED",
@@ -1666,6 +2056,42 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 }
                 auto_touch_down = down;
             }
+            // 0.2.0.2 (DIAGNOSTIC): live taps (see live_tap_path), only while the L3 cursor is off
+            if (!cursor_was_active) {
+                const auto tnow = std::chrono::steady_clock::now();
+                if (tnow >= live_tap_next_poll) {
+                    live_tap_next_poll = tnow + std::chrono::milliseconds(250);
+                    long long seq = -1;
+                    float x = 0, y = 0;
+                    if (read_live_tap(seq, x, y) && seq != live_tap_seq) {
+                        live_tap_seq = seq;
+                        if (x >= 1000) { // 0.3.0.7 DIAGNOSTIC: live controller press (bits = x - 1000, hold = y ms)
+                            vitox_host_live_press(static_cast<uint32_t>(x - 1000), static_cast<int>(y));
+                            out("vitox live press: buttons 0x{:X} hold {} ms (seq {})", static_cast<uint32_t>(x - 1000), static_cast<int>(y), seq);
+                        } else if (x >= 958 && y >= 542) { // 0.2.0.55 DIAGNOSTIC: not a touch - log two frames of scenes and dump the colour surfaces
+                            vitox_scene_diag_frames.store(x >= 959 ? 3 : 240, std::memory_order_relaxed); // 0.2.0.65: x 958 = 240 frames
+                            out("vitox live tap: scene diagnostic window requested (seq {})", seq);
+                        } else if (x >= 0 && x < 960 && y >= 0 && y < 544) {
+                            live_tap_x = x, live_tap_y = y;
+                            live_tap_until = tnow + std::chrono::milliseconds(200);
+                            out("vitox live tap: vita ({:.0f}, {:.0f}) seq {} t={:.1f}s | touch_mode front {}", x, y, seq,
+                                std::chrono::duration<double>(tnow - t_run).count(), static_cast<int>(emuenv->touch.touch_mode[SCE_TOUCH_PORT_FRONT]));
+                        }
+                    }
+                }
+                const bool down = tnow < live_tap_until;
+                if (down || live_tap_down) {
+                    auto &ts = emuenv->touch;
+                    const auto &d = emuenv->display;
+                    ts.renderer_focused = true;
+                    ts.mouse_x = d.viewport_x + live_tap_x / 960.0f * d.viewport_w;
+                    ts.mouse_y = d.viewport_y + live_tap_y / 544.0f * d.viewport_h;
+                    ts.mouse_button_left = down;
+                }
+                live_tap_down = down;
+            }
+            // 0.3.1.0: the DS4 bridge's touchpad and motion (only while the quick menu is closed, like every pad input)
+            ds4_feed.tick(*emuenv, host_input);
             if (host_input && host_input->generation() != input_gen) {
                 input_gen = host_input->generation();
                 refresh_controllers(emuenv->ctrl, *emuenv);
@@ -1683,6 +2109,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 out("m8a status t={:.0f}s: presents={} draws={} pipelines={} | dzn PSO failures={} | vblank_count={}", std::chrono::duration<double>(now - t_run).count(),
                     x.presents_ok, x.cmd_draw_indexed, x.pipelines_created, pso ? *pso : -1, emuenv->display.vblank_count.load());
                 cp("m9a4 cp status t={:.0f}s presents={} draws={}", std::chrono::duration<double>(now - t_run).count(), x.presents_ok, x.cmd_draw_indexed);
+                out("vitox perf threads: {}", vitox_thread_cpu_report()); // 0.2.0.34 PERF DIAGNOSTIC
                 // M9A.5 soak counters: guest threads, host handle count, audio buffers / underruns / host errors
                 size_t guest_threads = 0;
                 {
@@ -1703,42 +2130,53 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 // 0.0.24.56 (M9A.6 DIAGNOSTIC, read-only): every 30 s, each guest thread's state, wait target and PC/LR
                 // (module + offset) - finds what a stalled game waits on (Gravity Rush loading screen)
                 if (++thread_dump_tick % 6 == 0) {
-                    std::vector<ThreadStatePtr> ts;
+                    std::vector<ThreadStateRef> ts;
                     {
                         std::lock_guard<std::mutex> lock(emuenv->kernel.mutex);
                         for (const auto &[_, t] : emuenv->kernel.threads)
                             ts.push_back(t);
                     }
                     const auto where = [&](Address a) {
-                        const SceKernelModuleInfo *m = emuenv->kernel.find_module_by_addr(a);
+                        const std::optional<SceKernelModuleInfo> m = emuenv->kernel.find_module_by_addr(a);
                         return m ? fmt::format("{}+0x{:X}", m->module_name, a - m->segments[0].vaddr.address()) : fmt::format("0x{:08X}", a);
                     };
                     for (const auto &t : ts) {
-                        const auto st = static_cast<SceUInt32>(t->status);
+                        const auto st = static_cast<SceUInt32>(t->get_status());
                         const Address pc = t->cpu ? read_pc(*t->cpu) : 0, lr = t->cpu ? read_lr(*t->cpu) : 0;
-                        // 0.0.24.58: the waited object's live state - a semaphore with val >= the wanted count, or an event flag
-                        // whose pattern already matches, while a thread still sleeps on it, is a lost wake-up
-                        std::string obj;
-                        if (t->wait_target.type == SCE_KERNEL_WAITTYPE_SEMAPHORE) {
-                            if (const auto o = emuenv->kernel.objects.find<Semaphore>(t->wait_target.id))
-                                obj = fmt::format(" | sema '{}' val {} max {} waiters {}", o->name, o->val, o->max, o->waiters.size());
-                        } else if (t->wait_target.type == SCE_KERNEL_WAITTYPE_EVENTFLAG) {
-                            if (const auto o = emuenv->kernel.objects.find<EventFlag>(t->wait_target.id))
-                                obj = fmt::format(" | eventflag '{}' flags 0x{:X} waiters {}", o->name, o->flags, o->waiters.size());
-                        } else if (t->wait_target.id) {
-                            if (const auto o = emuenv->kernel.objects.find(t->wait_target.id))
-                                if (const auto *sp = dynamic_cast<const SyncPrimitive *>(o.get()))
-                                    obj = fmt::format(" | object '{}'", sp->name);
+                        // upstream-sync: the wait target and object internals are private upstream now
+                        const SceKernelThreadInfo vitox_ti = t->info(); // 0.3.3.27: wait type + object UID (public thread info)
+                        out("m9a6 thread {} '{}' status {} prio {} aff 0x{:X} | wait type 0x{:X} id {} | pc {} lr {} | r0 0x{:X} r1 0x{:X} r2 0x{:X}", t->id, t->name, st,
+                            vitox_ti.currentPriority, static_cast<uint32_t>(vitox_ti.currentCpuAffinityMask), static_cast<uint32_t>(vitox_ti.waitType), vitox_ti.waitId, where(pc), where(lr),
+                            t->cpu ? read_reg(*t->cpu, 0) : 0, t->cpu ? read_reg(*t->cpu, 1) : 0, t->cpu ? read_reg(*t->cpu, 2) : 0);
+                        // 0.3.3.27: what a lightweight wait is on - mutex owner/count, or the cond's mutex workarea and that mutex's owner
+                        if (vitox_ti.waitType & 0x100000) {
+                            if (const auto m = emuenv->kernel.objects.find<LwMutex>(vitox_ti.waitId)) {
+                                SceKernelLwMutexInfo mi{};
+                                if (m->info(mi) == 0)
+                                    out("m9a6   lwmutex {} '{}' owner {} count {} waiters {} work 0x{:X}", mi.uid, mi.name, mi.currentOwnerId, mi.currentCount, mi.numWaitThreads, mi.pWork.address());
+                            }
+                        } else if (vitox_ti.waitType & 0x200000) {
+                            if (const auto c = emuenv->kernel.objects.find<LwCond>(vitox_ti.waitId)) {
+                                SceKernelLwCondInfo ci{};
+                                if (c->info(ci) == 0) {
+                                    const SceKernelLwMutexWork *mw = ci.pLwMutex ? ci.pLwMutex.get(emuenv->mem) : nullptr;
+                                    out("m9a6   lwcond {} '{}' waiters {} | lwmutex work 0x{:X} uid {}", ci.uid, ci.name, ci.numWaitThreads, ci.pLwMutex.address(), mw ? mw->uid : -1);
+                                    if (mw) {
+                                        if (const auto m = emuenv->kernel.objects.find<LwMutex>(mw->uid)) {
+                                            SceKernelLwMutexInfo mi{};
+                                            if (m->info(mi) == 0)
+                                                out("m9a6     its lwmutex '{}' owner {} count {} waiters {}", mi.name, mi.currentOwnerId, mi.currentCount, mi.numWaitThreads);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        out("m9a6 thread {} '{}' status {} wait type 0x{:X} id {} | pc {} lr {} | r0 0x{:X} r1 0x{:X} r2 0x{:X}{}", t->id, t->name, st,
-                            t->wait_target.type, t->wait_target.id, where(pc), where(lr), t->cpu ? read_reg(*t->cpu, 0) : 0, t->cpu ? read_reg(*t->cpu, 1) : 0,
-                            t->cpu ? read_reg(*t->cpu, 2) : 0, obj);
                         // 0.0.24.61: likely return addresses on the guest stack (odd = Thumb, inside a loaded module), nearest first
-                        if (t->cpu && static_cast<SceUInt32>(t->status) == SCE_KERNEL_THREAD_STATUS_WAITING) {
+                        if (t->cpu && static_cast<SceUInt32>(t->get_status()) == SCE_KERNEL_THREAD_STATUS_WAITING) {
                             const Address sp = read_sp(*t->cpu);
                             std::string chain;
                             int found = 0;
-                            const Address top = t->stack_top();
+                            const Address top = t->stack.get() + t->stack_size;
                             std::vector<Address> stack_ras;
                             for (uint32_t i = 0; i < 1024 && found < 14 && sp + i * 4 + 4 <= top; ++i) {
                                 if (!Ptr<uint32_t>(sp + i * 4).valid(emuenv->mem))
@@ -1746,7 +2184,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                                 const uint32_t v = *Ptr<uint32_t>(sp + i * 4).get(emuenv->mem);
                                 if (!(v & 1) || v < 0x80000000u || v >= 0xE0000000u)
                                     continue;
-                                const SceKernelModuleInfo *m = emuenv->kernel.find_module_by_addr(v);
+                                const std::optional<SceKernelModuleInfo> m = emuenv->kernel.find_module_by_addr(v);
                                 if (!m || !m->segments[0].size || v >= m->segments[0].vaddr.address() + m->segments[0].memsz)
                                     continue; // code segment only
                                 chain += fmt::format(" {}+0x{:X}@sp+0x{:X}", m->module_name, v - m->segments[0].vaddr.address(), i * 4);
@@ -1834,7 +2272,9 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
 
     // ---- 8. Vita3K shutdown order: renderer preclose, render thread, gxm, display ----
     if (r.thread) {
-        if (r.timed_out || r.trapped) {
+        // 0.3.0.2: also on a LoadExec relaunch - the requesting game's other threads still run (upstream process_exit deletes
+        // them all before the relaunch); MGS HD's main thread ran on into address 0 and the teardown hung
+        if (r.timed_out || r.trapped || r.load_exec) {
             // the guest is still running: stop its threads FIRST, while the render, display-host and vblank threads still run -
             // a thread parked in sceDisplayWaitVblankStart only wakes on the next vblank (0.0.19.9), and one inside
             // sceGxmEndScene blocks on the full command queue once stop_render_thread has reset it (0.0.20.2)
@@ -1857,11 +2297,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             }
             // M9A.4R: a thread inside sceAudioOutOutput waits on its port - mark every port stopping and wake it first
             emuenv->audio.stop_all_ports();
-            {
-                std::lock_guard<std::mutex> lock(emuenv->kernel.mutex);
-                for (auto &[_, t] : emuenv->kernel.threads)
-                    t->exit_delete(false);
-            }
+            vitox_remove_guest_threads(emuenv->kernel);
             bool gone = false;
             {
                 std::unique_lock<std::mutex> lock(emuenv->kernel.mutex);
@@ -1873,12 +2309,12 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 std::lock_guard<std::mutex> lock(emuenv->kernel.mutex);
                 for (const auto &[tid, t] : emuenv->kernel.threads)
                     out("m8a timeout/trap shutdown: remaining thread id {} '{}' status {} | pc 0x{:08X} lr 0x{:08X} | last import NID 0x{:08X}", tid, t->name,
-                        static_cast<int>(t->status), t->cpu ? read_pc(*t->cpu) : 0u, t->cpu ? read_lr(*t->cpu) : 0u, vitox_last_import_nid(tid));
+                        static_cast<int>(t->get_status()), t->cpu ? read_pc(*t->cpu) : 0u, t->cpu ? read_lr(*t->cpu) : 0u, vitox_last_import_nid(tid));
             }
         }
         emuenv->renderer->preclose_action();
         renderer::stop_render_thread(*emuenv->renderer);
-        if (r.timed_out || r.trapped) {
+        if (r.timed_out || r.trapped || r.load_exec) {
             // the guest never reached sceGxmTerminate: do what it does before the join (as the M7B.2 early stop)
             emuenv->gxm.display_queue.abort();
             HANDLE h = nullptr;
@@ -1924,8 +2360,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     emuenv->overlay_manager.reset();
     out("m8f overlay teardown: overlay_manager {} | ime sessions {} scripted actions {} | ctrl overlay_input_intercepted={}",
         overlay_had ? "destroyed (input thread joined)" : "absent", ime_sessions, ime_actions_applied, emuenv->ctrl.overlay_input_intercepted.load());
-    if (r.thread)
-        emuenv->display.deinit();
+    if (emuenv->display.vblank_thread) // upstream-sync: it starts before the module starts now, also when no main thread runs
+        emuenv->display.deinit(emuenv->kernel);
     const VitoxExternalPresentStats s1 = vitox_external_present_stats();
     r.presents = s1.presents_ok;
     r.present_seconds = first_present_n ? std::chrono::duration<double>(t_last_present - t_first_present).count() : 0;
@@ -1956,12 +2392,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     // ---- 10. cleanup through Vita3K ----
     cp("m9a4 cp 16 cleanup begin");
     out("vitox gpu mem cleanup: begin | {}", gpu_mem());
-    main_thread.reset();
-    {
-        std::lock_guard<std::mutex> lock(emuenv->kernel.mutex);
-        for (auto &[_, t] : emuenv->kernel.threads)
-            t->exit_delete(false);
-    }
+    main_thread = {};
+    vitox_remove_guest_threads(emuenv->kernel);
     bool threads_gone = false;
     {
         std::unique_lock<std::mutex> lock(emuenv->kernel.mutex);
@@ -2040,6 +2472,13 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
 
 // ---- 0.0.27.0 internal resolution upscaling ----
 static std::atomic<float> g_vitox_res_multiplier{ 1.0f };
+
+// ---- 0.2.0.46 per-game 60 FPS mode ----
+std::atomic<int> g_vitox_fps60_request{ 0 };
+std::string vitox_gpu_mem_text() { return gpu_mem(); } // 0.2.0.77 DIAGNOSTIC: for the renderer cleanup step log
+bool vitox_fps60_mode = false; // read by vitox_import_dispatch.cpp (delays) and the SceGxm display thread (flip)
+extern "C" void vitox_launcher_set_frame_rate_60(int on) { g_vitox_fps60_request.store(on ? 1 : 0); }
+extern "C" void vitox_launcher_set_gpu_readback(int on) { vitox_gpu_readback_game = on != 0; }
 
 extern "C" void vitox_launcher_set_resolution_multiplier(float multiplier) {
     float m = std::round(multiplier * 2.0f) / 2.0f; // 0.5 steps

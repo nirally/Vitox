@@ -14,6 +14,14 @@ project(vitox_m3_core CXX C)
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
     message(FATAL_ERROR "Configure with -DCMAKE_SYSTEM_NAME=WindowsStore -DCMAKE_SYSTEM_VERSION=10.0.26100.0")
 endif()
+# upstream-sync: guards against upstream changes report (and keep going) with -DVITOX_SUBST_REPORT=ON
+function(vitox_guard_fail)
+    if (VITOX_SUBST_REPORT)
+        message(WARNING "VITOX-STALE guard: ${ARGV}")
+    else()
+        message(FATAL_ERROR ${ARGV})
+    endif()
+endfunction()
 
 set(VITA3K "C:/Vitox/Vita3K" CACHE PATH "Vita3K source (read-only)")
 set(VITOX_M2_DYNARMIC_BUILD "C:/Vitox/Vitox-M2/dynarmic-build" CACHE PATH "Approved W^X-shimmed Dynarmic wrapper")
@@ -27,6 +35,28 @@ add_compile_definitions(_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS _CRT_SECURE_NO_W
 file(WRITE "${CMAKE_BINARY_DIR}/vita3k/config/gitver.h"
     "#define APP_VER_HI 0\n#define APP_VER_MID 2\n#define APP_VER_LO 1\n#define APP_NUMBER 0\n")
 include_directories("${CMAKE_BINARY_DIR}/vita3k/config")
+# Vitox 0.2.0.10 (Killzone Mercenary: "Texture cache is full" exactly when the corruption starts): the texture cache holds
+# 8192 textures instead of 1024. TextureCacheSize sizes a member array, so EVERY target must see the same header: a
+# directory-wide override, searched first, created before any target.
+file(READ "${VITA3K}/vita3k/renderer/include/renderer/texture_cache.h" _vx_tc)
+string(FIND "${_vx_tc}" "static constexpr size_t TextureCacheSize = 1024;" _vx_tc_pos)
+if (_vx_tc_pos EQUAL -1)
+        vitox_guard_fail( "Vitox override texture_cache.h: TextureCacheSize line not found")
+endif()
+string(REPLACE "static constexpr size_t TextureCacheSize = 1024;" "static constexpr size_t TextureCacheSize = 2048; // Vitox 0.2.0.20 (was 1024; 8192 used ~1.2 GB more)" _vx_tc "${_vx_tc}")
+file(WRITE "${CMAKE_BINARY_DIR}/vitox-override/renderer/texture_cache.h.tmp" "${_vx_tc}")
+file(COPY_FILE "${CMAKE_BINARY_DIR}/vitox-override/renderer/texture_cache.h.tmp" "${CMAKE_BINARY_DIR}/vitox-override/renderer/texture_cache.h" ONLY_IF_DIFFERENT)
+include_directories(BEFORE "${CMAKE_BINARY_DIR}/vitox-override")
+# Vitox 0.2.0.53: VKSurfaceCache gets one extra public method (GPU -> guest read-back of a colour surface region for
+# sceGxmTransferDownscale; see m6c_surface_cache.cpp). Same directory-wide override, so every target sees the same class.
+file(READ "${VITA3K}/vita3k/renderer/include/renderer/vulkan/surface_cache.h" _vx_sc)
+string(FIND "${_vx_sc}" "    explicit VKSurfaceCache(VKState &state);" _vx_sc_pos)
+if (_vx_sc_pos EQUAL -1)
+        vitox_guard_fail( "Vitox override surface_cache.h: constructor line not found")
+endif()
+string(REPLACE "    explicit VKSurfaceCache(VKState &state);" "    explicit VKSurfaceCache(VKState &state);\n    bool vitox_read_surface_region(MemState &mem, Address address, uint32_t width, uint32_t height, uint32_t stride_bytes); // Vitox 0.2.0.53\n    void vitox_dump_surfaces(const char *path); // Vitox 0.2.0.55 DIAGNOSTIC\n    const ColorSurfaceCacheInfo *vitox_find_surface(Address address, Address *base); // Vitox 0.2.0.58" _vx_sc "${_vx_sc}")
+file(WRITE "${CMAKE_BINARY_DIR}/vitox-override/renderer/vulkan/surface_cache.h.tmp" "${_vx_sc}")
+file(COPY_FILE "${CMAKE_BINARY_DIR}/vitox-override/renderer/vulkan/surface_cache.h.tmp" "${CMAKE_BINARY_DIR}/vitox-override/renderer/vulkan/surface_cache.h" ONLY_IF_DIFFERENT)
 # M8A: the M7B.5/.6 per-scene/per-frame GPU-state diagnostics (read-only logging) are compiled in only with this option.
 # Lightweight health counters (draws, pipelines, PSO failures, presents, unknown imports) are always on.
 option(VITOX_DIAG_M7B "M7B.5/.6 render/display-path diagnostic logging" OFF)
@@ -119,8 +149,8 @@ set(VITOX_CORE_EXCLUDED
     "all other modules/* TUs"
 )
 list(APPEND VITOX_CORE_VITA3K_SOURCES
-    vita3k/util/src/arm.cpp                  # encode_arm_inst (import stubs / export branches)
-    vita3k/module/src/write_return_value.cpp # module bridge return path
+    vita3k/cpu/src/arm.cpp                   # encode_arm_inst (import stubs / export branches; upstream moved it from util/ late 2026)
+    vita3k/module/src/call_result.cpp        # module bridge return path (was write_return_value.cpp)
     # 0.0.7.0 (M4.1): stateful HLE export family SceSysmem (memory blocks, SysmemState in obj_store)
     vita3k/modules/SceSysmem/SceSysmem.cpp
     vita3k/modules/SceSysmem/SceSysmemForDriver.cpp # ksceKernel{Alloc,Free}MemBlock/GetMemBlockBase (CALL_EXPORT targets)
@@ -145,9 +175,15 @@ function(vitox_substitute src_rel dst_name)
         math(EXPR j "${i} + 1")
         set(_old "${ARGV${i}}")
         set(_new "${ARGV${j}}")
+        string(REPLACE "@VITA3K@" "${VITA3K}" _new "${_new}") # upstream-sync: no hard-coded source tree in patches
         string(FIND "${_t}" "${_old}" _pos)
         if (_pos EQUAL -1)
-            message(FATAL_ERROR "Vitox shim ${dst_name}: expected upstream text not found in ${src_rel}:\n${_old}")
+            if (VITOX_SUBST_REPORT) # upstream-sync: list every stale pattern instead of stopping at the first
+                string(SUBSTRING "${_old}" 0 160 _head)
+                message(WARNING "VITOX-STALE ${dst_name} (${src_rel}) pair ${i}: ${_head}")
+            else()
+                message(FATAL_ERROR "Vitox shim ${dst_name}: expected upstream text not found in ${src_rel}:\n${_old}")
+            endif()
         endif()
         string(REPLACE "${_old}" "${_new}" _t "${_t}")
     endforeach()
@@ -177,12 +213,120 @@ vitox_substitute(vita3k/kernel/src/load_self.cpp load_self.cpp
 # ---- 0.1.1.10 COMPAT (start-of-game buzzer): upstream fills every new guest thread stack with 0xCC. Games that queue an
 # audio buffer from their stack before writing it (seen: Killzone Mercenary, every other 256-frame buffer = 0xCCCC for the
 # first ~0.3 s) then play a loud -0.4 DC square wave. Zero-filled stacks make such a buffer silent.
+# ---- 0.3.0.6 COMPAT (MGS3 HD New Game hang): upstream #4228 rejects SCE_KERNEL_ATTR_NOTIFY_CB_WAKEUP_ONLY (0x800) for
+# simple events; the game creates them with 0x900 (works on hardware), kept the error as the event ID and spun on it.
+vitox_substitute(vita3k/kernel/src/sync_primitives.cpp sync_primitives.cpp) # upstream-sync: upstream now accepts 0x800 itself
 vitox_substitute(vita3k/kernel/src/thread.cpp thread.cpp
-[=[    memset(stack.get_ptr<void>().get(mem), 0xcc, stack_size);]=]
-[=[    memset(stack.get_ptr<void>().get(mem), 0, stack_size); // Vitox 0.1.1.10: upstream 0xcc (audible as a buzz)]=])
-list(REMOVE_ITEM VITOX_CORE_VITA3K_SOURCES vita3k/kernel/src/load_self.cpp vita3k/kernel/src/thread.cpp)
+[=[    memset(stack.get_ptr<void>().get(mem), 0xcc, this->stack_size);]=]
+[=[    memset(stack.get_ptr<void>().get(mem), 0, this->stack_size); // Vitox 0.1.1.10: upstream 0xcc (audible as a buzz)]=]
+[=[#include <util/log.h>]=]
+[=[#include <util/log.h>
+
+// Vitox 0.3.3.30 (God of War Collection black screen): on the PS Vita, threads pinned to the same single core at the same
+// priority never run at the same time - one runs until it blocks. libfios2's SceFiosCallback and SceFiosIO threads (core 2,
+// priority 66) take the SceFiosChunk and SceFiosScheduler lightweight mutexes in opposite orders, which only works under that
+// rule; run truly in parallel here they deadlocked and every file read waited forever. FIOS threads pinned to one core
+// therefore take turns per (core, priority): the turn is taken before guest code runs, kept through kernel calls that do
+// not block, and handed on when the thread waits (kernel or host wait), parks or ends. Other threads are unaffected.
+#include <bit>
+#include <chrono>
+#include <mutex>
+#include <condition_variable>
+#include <cstring>
+#include <map>
+namespace {
+struct VitoxTurn {
+    std::mutex m;
+    std::condition_variable cv;
+    const void *owner = nullptr;
+};
+std::mutex vitox_turns_m;
+std::map<uint64_t, VitoxTurn> vitox_turns;
+std::map<const void *, VitoxTurn *> vitox_turn_held;
+bool vitox_turn_eligible(const char *name, SceInt32 aff) {
+    return std::popcount(static_cast<uint32_t>(aff)) == 1 && std::strncmp(name, "SceFios", 7) == 0;
+}
+void vitox_turn_release(const void *t) {
+    VitoxTurn *turn = nullptr;
+    {
+        const std::lock_guard<std::mutex> g(vitox_turns_m);
+        const auto it = vitox_turn_held.find(t);
+        if (it == vitox_turn_held.end())
+            return;
+        turn = it->second;
+        vitox_turn_held.erase(it);
+    }
+    {
+        const std::lock_guard<std::mutex> g(turn->m);
+        if (turn->owner == t)
+            turn->owner = nullptr;
+    }
+    turn->cv.notify_all();
+}
+template <typename F>
+void vitox_turn_acquire(const void *t, const char *name, SceInt32 aff, int prio, F &&should_stop) {
+    if (!vitox_turn_eligible(name, aff))
+        return;
+    VitoxTurn *turn;
+    {
+        const std::lock_guard<std::mutex> g(vitox_turns_m);
+        if (vitox_turn_held.count(t))
+            return;
+        turn = &vitox_turns[(static_cast<uint64_t>(static_cast<uint32_t>(aff)) << 32) | static_cast<uint32_t>(prio)];
+    }
+    std::unique_lock<std::mutex> l(turn->m);
+    while (turn->owner && turn->owner != t) {
+        turn->cv.wait_for(l, std::chrono::milliseconds(5));
+        if (turn->owner && turn->owner != t) {
+            l.unlock();
+            const bool stop = should_stop();
+            l.lock();
+            if (stop)
+                return; // ending: run without the turn rather than wait on it
+        }
+    }
+    turn->owner = t;
+    l.unlock();
+    const std::lock_guard<std::mutex> g(vitox_turns_m);
+    vitox_turn_held[t] = turn;
+}
+} // namespace]=]
+[=[    vfp_area.save(cpu->get_context());
+    update_status(ThreadStatus::waiting);]=]
+[=[    vfp_area.save(cpu->get_context());
+    update_status(ThreadStatus::waiting);
+    vitox_turn_release(this); // Vitox 0.3.3.30: a waiting thread hands its core turn on]=]
+[=[        lock.unlock();
+        const GuestExit exit = cpu->run(step]=]
+[=[        lock.unlock();
+        vitox_turn_acquire(this, name, affinity_mask, priority, [&] { lock.lock(); const bool e = exiting(); lock.unlock(); return e; }); // Vitox 0.3.3.30
+        const GuestExit exit = cpu->run(step]=]
+[=[        cv.wait(lock, [&] { return status == ThreadStatus::running || exiting(); });]=]
+[=[        if (status != ThreadStatus::running)
+            vitox_turn_release(this); // Vitox 0.3.3.30: parked (dormant or busy elsewhere)
+        cv.wait(lock, [&] { return status == ThreadStatus::running || exiting(); });]=]
+[=[    } while (finish_run(lock));]=]
+[=[    } while (finish_run(lock));
+    vitox_turn_release(this); // Vitox 0.3.3.30]=]
+[=[    thread.host_waiting = true;]=]
+[=[    thread.host_waiting = true;
+    vitox_turn_release(&thread); // Vitox 0.3.3.30: a host wait hands the core turn on]=]
+[=[        case GuestExit::Kind::stopped:
+            after_kernel_call = false;
+            break;]=]
+[=[        case GuestExit::Kind::stopped:
+            after_kernel_call = false;
+            vitox_turn_release(this); // Vitox 0.3.3.30
+            break;]=]
+[=[        if (exit.kind == GuestExit::Kind::returned)
+            return exit.value;]=]
+[=[        if (exit.kind == GuestExit::Kind::returned) {
+            vitox_turn_release(this); // Vitox 0.3.3.30
+            return exit.value;
+        }]=])
+list(REMOVE_ITEM VITOX_CORE_VITA3K_SOURCES vita3k/kernel/src/load_self.cpp vita3k/kernel/src/thread.cpp vita3k/kernel/src/sync_primitives.cpp)
 list(TRANSFORM VITOX_CORE_VITA3K_SOURCES PREPEND "${VITA3K}/" OUTPUT_VARIABLE _vitox_core_abs)
-list(APPEND _vitox_core_abs "${CMAKE_BINARY_DIR}/vitox-patched/load_self.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/thread.cpp")
+list(APPEND _vitox_core_abs "${CMAKE_BINARY_DIR}/vitox-patched/load_self.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/thread.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/sync_primitives.cpp")
 list(APPEND VITOX_CORE_VITA3K_SOURCES "vita3k/kernel/src/load_self.cpp(shimmed:dump->std::filesystem)" "vita3k/kernel/src/thread.cpp(shimmed:stack fill 0)")
 string(REPLACE ";" " " _vitox_src_str "${VITOX_CORE_VITA3K_SOURCES}")
 string(REPLACE ";" "; " _vitox_exc_str "${VITOX_CORE_EXCLUDED}")
@@ -362,7 +506,7 @@ target_link_libraries(vitox_m4_emuenv PRIVATE vitox_core)
 # Drift guard for the inert camera substitute: upstream camera.h / camera.cpp are pinned by hash.
 set(_vitox_cam_pins
     "vita3k/camera/include/camera/camera.h|b875d86960a8d2557b3dcc5fcd1d1657f1334dfb88677e0b79352e90157f41e6"
-    "vita3k/camera/src/camera.cpp|b296af635b6e456b229fcb95686324b396940f4959d4d1301586d149c4fdfd25")
+    "vita3k/camera/src/camera.cpp|3dfd27e94b97915293d461b8102cf1683136b27e792570b86564596f7c8618b5")
 foreach (pin ${_vitox_cam_pins})
     string(REPLACE "|" ";" pp "${pin}")
     list(GET pp 0 f)
@@ -370,7 +514,7 @@ foreach (pin ${_vitox_cam_pins})
     file(SHA256 "${VITA3K}/${f}" got)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VITA3K}/${f}")
     if (NOT got STREQUAL want)
-        message(FATAL_ERROR "Vitox inert camera: upstream ${f} changed (sha256 ${got} != ${want}); re-check compat/vitox_camera_inert.cpp")
+                vitox_guard_fail( "Vitox inert camera: upstream ${f} changed (sha256 ${got} != ${want}); re-check compat/vitox_camera_inert.cpp")
     endif()
 endforeach()
 add_library(vitox_emuenv STATIC
@@ -584,12 +728,87 @@ vitox_substitute(vita3k/io/src/device.cpp m8c_device.cpp
 #endif
     return fs_utils::construct_file_name(base_path, get_device_string(dev, false), path, ext);
 }]=])
+# Vitox 0.2.0.29 (Killzone Mercenary corrupted streamed textures): upstream io has no locking and sceIoPread is
+# tell + seek + read + seek back on the shared host FILE. Concurrent preads on one archive fd (the game's streaming
+# threads) moved each other's position, so texture data was read from the wrong file offset. One recursive mutex now
+# serializes the descriptor functions, and sceIoPread/sceIoPwrite hold it across the whole sequence.
+vitox_substitute(vita3k/io/src/io.cpp vx_io.cpp
+[=[#include <string>
+]=]
+[=[#include <string>
+#include <mutex>
+std::recursive_mutex vitox_io_mutex; // Vitox 0.2.0.29
+]=]
+[=[SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name) {
+]=]
+[=[SceUID open_file(IOState &io, const char *path, const int flags, const fs::path &vita_fs_path, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=]
+[=[int read_file(void *data, IOState &io, const SceUID fd, const SceSize size, const char *export_name) {
+]=]
+[=[int read_file(void *data, IOState &io, const SceUID fd, const SceSize size, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=]
+[=[int write_file(SceUID fd, const void *data, const SceSize size, const IOState &io, const char *export_name) {
+]=]
+[=[int write_file(SceUID fd, const void *data, const SceSize size, const IOState &io, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=]
+[=[SceOff seek_file(const SceUID fd, const SceOff offset, const SceIoSeekMode whence, IOState &io, const char *export_name) {
+]=]
+[=[SceOff seek_file(const SceUID fd, const SceOff offset, const SceIoSeekMode whence, IOState &io, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=]
+[=[SceOff tell_file(IOState &io, const SceUID fd, const char *export_name) {
+]=]
+[=[SceOff tell_file(IOState &io, const SceUID fd, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=]
+[=[int close_file(IOState &io, const SceUID fd, const char *export_name) {
+]=]
+[=[int close_file(IOState &io, const SceUID fd, const char *export_name) {
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex);
+]=])
+vitox_substitute(vita3k/modules/SceLibKernel/SceLibKernel.cpp vx_SceLibKernel.cpp
+[=[#include "SceLibKernel.h"
+#include <modules/module_parent.h>
+#include <v3kprintf.h>
+
+#include <../SceIofilemgr/SceIofilemgr.h>
+#include <../SceKernelModulemgr/SceModulemgr.h>
+#include <../SceKernelThreadMgr/SceThreadmgr.h>
+]=]
+[=[#include "@VITA3K@/vita3k/modules/SceLibKernel/SceLibKernel.h" // Vitox 0.2.0.29: the patched copy lives in vitox-patched
+#include <modules/module_parent.h>
+#include <v3kprintf.h>
+
+#include "@VITA3K@/vita3k/modules/SceIofilemgr/SceIofilemgr.h"
+#include "@VITA3K@/vita3k/modules/SceKernelModulemgr/SceModulemgr.h"
+#include "@VITA3K@/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.h"
+]=]
+[=[EXPORT(SceSSize, sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
+]=]
+[=[#include <mutex>
+extern std::recursive_mutex vitox_io_mutex; // Vitox 0.2.0.29 (vx_io.cpp)
+EXPORT(SceSSize, sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex); // atomic tell/seek/read/seek
+]=]
+[=[EXPORT(SceSSize, sceIoPwrite, SceUID fd, Ptr<const void> buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(sceIoPwrite, fd, buf, nbyte, offset);
+]=]
+[=[EXPORT(SceSSize, sceIoPwrite, SceUID fd, Ptr<const void> buf, SceSize nbyte, SceOff offset) {
+    TRACY_FUNC(sceIoPwrite, fd, buf, nbyte, offset);
+    std::lock_guard<std::recursive_mutex> vitox_lock(vitox_io_mutex); // atomic tell/seek/write/seek
+]=])
 set(VITOX_HOSTIO_VITA3K_SOURCES
-    vita3k/io/src/filesystem.cpp vita3k/io/src/io.cpp vita3k/io/src/state_functions.cpp
+    vita3k/io/src/filesystem.cpp vita3k/io/src/state_functions.cpp
     vita3k/config/src/settings.cpp vita3k/input/src/physical_key.cpp
     vita3k/util/src/logging.cpp) # 0.0.9.0 (M5A): real logging::init
 list(TRANSFORM VITOX_HOSTIO_VITA3K_SOURCES PREPEND "${VITA3K}/" OUTPUT_VARIABLE _hostio_abs)
 add_library(vitox_hostio STATIC ${_hostio_abs}
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_io.cpp" # Vitox 0.2.0.29: io.cpp with the descriptor lock
     "${CMAKE_BINARY_DIR}/vitox-patched/m8c_device.cpp" "${VITOX_M3}/compat/vitox_firmware_root.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/config.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/fs_utils.cpp"
@@ -727,24 +946,27 @@ vitox_substitute(vita3k/modules/module_parent.cpp module_parent.cpp
     extern const ImportVarFactory import___stack_chk_guard;
     const std::vector<VarExport> var_exports{ { 0x93B8AA67 /* VAR_NID(__stack_chk_guard) in nids.inc */, import___stack_chk_guard } };]=]
 [=[    const ImportFn *fn = resolve_import(nid);
-    if (fn) {]=]
+    if (fn)
+        return (*fn)(emuenv, cpu, thread_id);
+]=]
 [=[    const ImportFn *fn = resolve_import(nid);
     vitox_note_import_call(nid, thread_id, fn != nullptr); // Vitox shim: observation only
     vitox_observe_import_args(emuenv, cpu, nid); // Vitox M7B.6: read-only argument logging (diagnostic)
-    if (fn) {]=]
-# M8B.1 diagnostic trap (only when the launcher enables it): an unselected NID stops the guest, upstream's return-0
-# below is not reached
-[=[    } else {
-        const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-        // make the function return 0
-        write_reg(*thread->cpu, 0, 0);
-]=]
-[=[    } else if (vitox_import_trap(emuenv, cpu, nid, thread_id)) {
-        // Vitox M8B.1 diagnostic trap: every guest thread is stopped and nothing is returned to the guest
-    } else {
-        const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-        // make the function return 0
-        write_reg(*thread->cpu, 0, 0);
+    if (fn) {
+        // Vitox 0.2.0.37 PERF DIAGNOSTIC: wall time each HLE import keeps the calling guest thread (vitox_import_time)
+        struct VitoxImportTimer {
+            EmuEnvState &e;
+            uint32_t n;
+            SceUID t;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~VitoxImportTimer() { vitox_import_time(e, n, t, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
+        } vitox_import_timer{ emuenv, nid, thread_id };
+        return (*fn)(emuenv, cpu, thread_id);
+    }
+    // M8B.1 trap / offline answers (vitox_import_dispatch.cpp): when it handles the NID it wrote r0 itself (or stopped
+    // every guest thread), so nothing more is written (upsync: call_import returns a CallResult since late 2026)
+    if (vitox_import_trap(emuenv, cpu, nid, thread_id))
+        return {};
 ]=]
 [=[    module_buffer = decrypt_fself(module_buffer, emuenv.license.rif[emuenv.io.title_id].key);]=]
 [=[    // Vitox shim: the unencrypted-only path by default (M5B); M8C.2 (staged LLE precheck only) switches to Vita3K's REAL
@@ -757,12 +979,146 @@ vitox_substitute(vita3k/modules/module_parent.cpp module_parent.cpp
 [=[    vitox_init_selected_libraries(emuenv); // Vitox shim: the selected modules' real LIBRARY_INITs]=])
 set_target_properties(vitox_dlmalloc PROPERTIES EXCLUDE_FROM_ALL OFF)
 file(GLOB _vitox_libatrac9 "${VITA3K}/external/LibAtrac9/C/src/*.c") # M9A.6: ATRAC9 decoder (plain C)
+# Vitox 0.2.0.39 PERF: sceKernelDelayThread through vitox_delay_thread_hook (delay histogram; texdiag 23 = high-resolution
+# timer for delays under 4 ms - Killzone polls with short delays ~18x per frame and each overslept to ~1.5 ms)
+vitox_substitute(vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp vx_SceThreadmgr.cpp
+[=[#include "SceThreadmgr.h"
+]=]
+[=[#include "@VITA3K@/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.h" // Vitox: patched copy lives in vitox-patched
+bool vitox_delay_thread_hook(uint32_t us); // Vitox 0.2.0.39 (vitox_import_dispatch.cpp)
+]=]
+[=[static int delay_thread(KernelState &kernel, SceUID thread_id, SceUInt delay_us) {
+    if (delay_us == 0)
+        return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+]=]
+[=[static int delay_thread(KernelState &kernel, SceUID thread_id, SceUInt delay_us) {
+    if (delay_us == 0)
+        return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
+    if (vitox_delay_thread_hook(delay_us)) // Vitox 0.2.0.39
+        return SCE_KERNEL_OK;
+]=])
+# Vitox 0.2.0.48: 60 FPS mode pad reads (see the pair below)
+vitox_substitute(vita3k/ctrl/src/ctrl.cpp vx_ctrl.cpp
+[=[#include <util/log.h>
+]=]
+[=[#include <util/log.h>
+
+#include <chrono>
+#include <thread>
+]=])
+# Vitox 0.3.3.2: Vita3K-Plus ports (nckstwrt/Vita3K-Plus) outside the shader translator
+#  - 43bd62e0: H.264 frames smaller than the output buffer (Hatsune Miku 512x512 videos) are copied without reading past them
+#  - d4bd20ff: ATRAC9 voices count generated samples per system channel, so mono streams keep time (MGS3 audio/subtitle sync)
+vitox_substitute(vita3k/codec/src/h264.cpp vx_h264.cpp
+[=[#include <cassert>
+]=]
+[=[#include <algorithm>
+#include <cassert>
+]=]
+[=[void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3) {
+    for (size_t i = 0; i < height; i++) {
+        memcpy(dest, &frame->data[0][frame->linesize[0] * i], width);
+        dest += width;
+    }
+
+    if (is_p3) {
+        for (size_t i = 0; i < height / 2; i++) {
+            memcpy(dest, &frame->data[1][frame->linesize[1] * i], width / 2);
+            dest += width / 2;
+        }
+        for (size_t i = 0; i < height / 2; i++) {
+            memcpy(dest, &frame->data[2][frame->linesize[2] * i], width / 2);
+            dest += width / 2;
+        }
+    } else {
+        // p2 format, U and V are interleaved
+        for (size_t i = 0; i < height / 2; i++) {
+            const uint8_t *src_u = &frame->data[1][frame->linesize[1] * i];
+            const uint8_t *src_v = &frame->data[2][frame->linesize[2] * i];
+            for (size_t j = 0; j < width / 2; j++) {
+                dest[0] = src_u[j];
+                dest[1] = src_v[j];
+                dest += 2;
+            }
+        }
+    }
+}
+]=]
+[=[void copy_yuv_data_from_frame(AVFrame *frame, uint8_t *dest, const uint32_t width, const uint32_t height, bool is_p3) {
+    // Vitox 0.3.3.2 (port of Vita3K+ 43bd62e0, nckstwrt): the buffer can be larger than the picture (titles pass their
+    // maximum size until a picture reports its own, e.g. the 512x512 Hatsune Miku videos): never read past the frame
+    const uint32_t cw = std::min(width, static_cast<uint32_t>(frame->width));
+    const uint32_t ch = std::min(height, static_cast<uint32_t>(frame->height));
+    for (size_t i = 0; i < ch; i++)
+        memcpy(dest + i * width, &frame->data[0][frame->linesize[0] * i], cw);
+    dest += static_cast<size_t>(width) * height;
+
+    if (is_p3) {
+        for (size_t i = 0; i < ch / 2; i++)
+            memcpy(dest + i * (width / 2), &frame->data[1][frame->linesize[1] * i], cw / 2);
+        dest += static_cast<size_t>(width / 2) * (height / 2);
+        for (size_t i = 0; i < ch / 2; i++)
+            memcpy(dest + i * (width / 2), &frame->data[2][frame->linesize[2] * i], cw / 2);
+    } else {
+        // p2 format, U and V are interleaved
+        for (size_t i = 0; i < ch / 2; i++) {
+            const uint8_t *src_u = &frame->data[1][frame->linesize[1] * i];
+            const uint8_t *src_v = &frame->data[2][frame->linesize[2] * i];
+            uint8_t *row = dest + i * (2 * (width / 2));
+            for (size_t j = 0; j < cw / 2; j++) {
+                row[0] = src_u[j];
+                row[1] = src_v[j];
+                row += 2;
+            }
+        }
+    }
+}
+]=])
+vitox_substitute(vita3k/ngs/src/modules/atrac9.cpp vx_ngs_atrac9.cpp
+[=[    state->samples_generated_since_key_on += decoded_size * params->channels;
+    state->samples_generated_total += decoded_size * params->channels;]=]
+[=[    state->samples_generated_since_key_on += decoded_size * SCE_NGS_MAX_SYSTEM_CHANNELS; // Vitox 0.3.3.2 (Vita3K+ d4bd20ff)
+    state->samples_generated_total += decoded_size * SCE_NGS_MAX_SYSTEM_CHANNELS;]=])
+# upstream-sync: upstream's vblank-rate setting replaced the FPS hack; its pad read handles faster vblanks itself
 add_library(vitox_hle STATIC
     "${CMAKE_BINARY_DIR}/vitox-patched/module_parent.cpp"
+    # option 2 (late 2026): module TUs of every remaining upstream-implemented export (C:/Vitox/tools/hleall/gen.py)
+    "${VITA3K}/vita3k/modules/SceAppMgr/SceSharedFb.cpp"
+    "${VITA3K}/vita3k/regmgr/src/regmgr.cpp" # registry exports; with no registry loaded every read returns its default
+    "${VITA3K}/vita3k/modules/SceAppUtil/SceAppUtilCache.cpp"
+    "${VITA3K}/vita3k/modules/SceAtrac/SceAtrac.cpp"
+    "${VITA3K}/vita3k/modules/SceDriverUser/SceErrorUser.cpp"
+    "${VITA3K}/vita3k/modules/SceError/SceError.cpp"
+    "${VITA3K}/vita3k/modules/SceFios2Kernel/SceFios2Kernel02.cpp"
+    "${VITA3K}/vita3k/modules/SceGxm/SceGxmInternal.cpp"
+    "${VITA3K}/vita3k/modules/SceGxm/SceGxmInternalForVsh.cpp"
+    "${VITA3K}/vita3k/modules/SceIpmi/SceIpmi.cpp"
+    "${VITA3K}/vita3k/modules/SceKernelDmacMgr/SceDmacmgr.cpp"
+    "${VITA3K}/vita3k/modules/SceKernelModulemgr/SceModulemgrForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceLibKernel/SceKernelForMono.cpp"
+    "${VITA3K}/vita3k/modules/SceLibKernel/SceKernelForVM.cpp"
+    "${VITA3K}/vita3k/modules/SceLibKernel/SceLibRng.cpp"
+    "${VITA3K}/vita3k/modules/SceLibKernel/SceRtabi.cpp"
+    "${VITA3K}/vita3k/modules/SceLibc/SceLibc.cpp"
+    "${VITA3K}/vita3k/modules/SceLibc/SceLibm.cpp"
+    "${VITA3K}/vita3k/modules/SceLibc/SceLibstdcxx.cpp"
+    "${VITA3K}/vita3k/modules/ScePaf/ScePafStdc.cpp"
+    "${VITA3K}/vita3k/modules/ScePower/ScePowerForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceProcessmgr/SceProcessmgrForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceRegistryMgr/SceRegMgr.cpp"
+    "${VITA3K}/vita3k/modules/SceRegistryMgr/SceRegMgrForGame.cpp"
+    "${VITA3K}/vita3k/modules/SceRegistryMgr/SceRegMgrForSDK.cpp"
+    "${VITA3K}/vita3k/modules/SceSblSsMgr/SceSblRng.cpp"
+    "${VITA3K}/vita3k/modules/SceShellSvc/SceShellSvc.cpp"
+    "${VITA3K}/vita3k/modules/SceSysmem/SceCpuForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceSysmem/SceDebugForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceSysmem/SceProcEventForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceSysmem/SceSysclibForDriver.cpp"
+    "${VITA3K}/vita3k/modules/SceVshBridge/SceVshBridge.cpp"
     "${VITA3K}/vita3k/module/src/load_module.cpp"
-    "${VITA3K}/vita3k/modules/SceLibKernel/SceLibKernel.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_SceLibKernel.cpp" # Vitox 0.2.0.29: atomic sceIoPread/Pwrite
     "${VITA3K}/vita3k/modules/SceIofilemgr/SceIofilemgr.cpp"
-    "${VITA3K}/vita3k/modules/SceKernelThreadMgr/SceThreadmgr.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_SceThreadmgr.cpp" # Vitox 0.2.0.39
     "${VITA3K}/vita3k/modules/SceKernelModulemgr/SceModulemgr.cpp"
     "${VITOX_M3}/compat/vitox_fself.cpp"
     "${VITOX_M3}/compat/vitox_sha256.cpp"
@@ -770,7 +1126,7 @@ add_library(vitox_hle STATIC
     "${VITOX_M3}/core-probe/vitox_homebrew_probe.cpp"
     # M8B.2 (approved): REAL SceCtrl HLE + REAL vita3k/ctrl, fed by the WGI-backed 18-function SDL3 gamepad shim
     "${VITA3K}/vita3k/modules/SceCtrl/SceCtrl.cpp"
-    "${VITA3K}/vita3k/ctrl/src/ctrl.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_ctrl.cpp" # Vitox 0.2.0.48
     "${VITOX_M3}/sdl-shim/vitox_sdl_gamepad.cpp"
     # M8B.1 (VitaGraphs runtime trap 8): REAL SceTouch HLE + REAL vita3k/touch (no host touch: peek returns no reports)
     "${VITA3K}/vita3k/modules/SceTouch/SceTouch.cpp"
@@ -823,7 +1179,7 @@ add_library(vitox_hle STATIC
     # M9A.4N: patched copy - offline sceNetCtlInetGetState (see the vitox_substitute below)
     "${CMAKE_BINARY_DIR}/vitox-patched/m9a4_SceNetCtl.cpp"
     # SceNetCtl's adhoc thread calls sceNpManagerGetNpId (CALL_EXPORT): REAL SceNpManager + np/src/init.cpp (NpState)
-    "${VITA3K}/vita3k/modules/SceNpManager/SceNpManager.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_SceNpManager.cpp" # 0.2.0.1: patched copy (service state delivered on change only), see vitox_substitute below
     "${VITA3K}/vita3k/np/src/init.cpp"
     # M9A.4O (autonomous boot work, app-staging trap 14 from SceLibFios2 code on the main thread): REAL SceAppMgr +
     # SceAppMgrUser (sceAppMgrIsGameProgram returns 0; _sceAppMgrGetAppState -> __sceAppMgrGetAppState zeroes the state)
@@ -885,7 +1241,7 @@ add_library(vitox_hle STATIC
     "${VITA3K}/vita3k/codec/src/aac.cpp"
     "${VITA3K}/vita3k/codec/src/mp3.cpp"
     "${VITA3K}/vita3k/codec/src/mjpeg.cpp"
-    "${VITA3K}/vita3k/codec/src/h264.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_h264.cpp" # 0.3.3.2: patched copy (Vita3K+ 43bd62e0)
     # M9A.7 (Danganronpa, first trap + import batch): REAL upstream SceNgs (with the vita3k/ngs engine, which
     # upstream app_init starts with ngs::init), SceAvPlayer (over codec/player.cpp + FFmpeg), SceIme and SceLiveAreaUtil
     "${VITA3K}/vita3k/modules/SceNgsUser/SceNgs.cpp"
@@ -895,6 +1251,13 @@ add_library(vitox_hle STATIC
     # M9A.9 (Catherine Full Body, pre-run import batch CFB-1): upstream stub TUs (UNIMPLEMENTED / STUBBED only, no host
     # sockets): online play (RUDP, adhoc matching, voice QoS, NP WebApi + invitation dialog), game update, libJson
     "${VITA3K}/vita3k/modules/SceRudp/SceLibRudp.cpp"
+    # 0.2.0.71 (Run Sackboy! Run! / Ridge Racer pre-run import closure): upstream stub TUs (every export UNIMPLEMENTED
+    # upstream: no host access, no network) - location, near, PS Store commerce, NP messages, Facebook
+    "${VITA3K}/vita3k/modules/SceLocation/SceLibLocation.cpp"
+    "${VITA3K}/vita3k/modules/SceNearUtil/SceNearUtil.cpp"
+    "${VITA3K}/vita3k/modules/SceNpCommerce2/SceNpCommerce2.cpp"
+    "${VITA3K}/vita3k/modules/SceNpMessage/SceNpMessage.cpp"
+    "${VITA3K}/vita3k/modules/SceNpSnsFacebook/SceNpSnsFacebook.cpp"
     # 0.1.1.0 (BOOT-4: Killzone Mercenary / WipEout 2048 / Sly Cooper / Project DIVA X pre-run import closure): upstream
     # stub TUs (every export UNIMPLEMENTED upstream: no host access) - coredump handlers, NP party, photo export, shutter
     # sound, system gesture recognizers, and the libult debug/perf hooks (SceUlobjMgr / SceUlobjDbg / ScePerf)
@@ -918,7 +1281,7 @@ add_library(vitox_hle STATIC
     "${VITA3K}/vita3k/modules/SceLibJson/SceLibJson.cpp"
     "${VITA3K}/vita3k/codec/src/player.cpp"
     "${VITA3K}/vita3k/codec/src/pcm.cpp"
-    "${VITA3K}/vita3k/ngs/src/modules/atrac9.cpp" "${VITA3K}/vita3k/ngs/src/modules/compressor.cpp" "${VITA3K}/vita3k/ngs/src/modules/delay.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_ngs_atrac9.cpp" "${VITA3K}/vita3k/ngs/src/modules/compressor.cpp" "${VITA3K}/vita3k/ngs/src/modules/delay.cpp"
     "${VITA3K}/vita3k/ngs/src/modules/distortion.cpp" "${VITA3K}/vita3k/ngs/src/modules/envelope.cpp" "${VITA3K}/vita3k/ngs/src/modules/equalizer.cpp"
     "${VITA3K}/vita3k/ngs/src/modules/filter.cpp" "${VITA3K}/vita3k/ngs/src/modules/generator.cpp" "${VITA3K}/vita3k/ngs/src/modules/mixer.cpp"
     "${VITA3K}/vita3k/ngs/src/modules/output.cpp" "${VITA3K}/vita3k/ngs/src/modules/pauser.cpp" "${VITA3K}/vita3k/ngs/src/modules/pitchshift.cpp"
@@ -1060,7 +1423,7 @@ vitox_substitute(vita3k/util/src/net_utils.cpp m9a4_net_utils.cpp
     UINT i;
     ULONG ulOutBufLen = sizeof(IP_ADAPTER_INFO);
     pAdapterInfo = (IP_ADAPTER_INFO *)malloc(sizeof(IP_ADAPTER_INFO));
-    if (pAdapterInfo == NULL) {
+    if (pAdapterInfo == nullptr) {
         LOG_CRITICAL("Error allocating memory needed to call GetAdaptersinfo");
         return ret_addrs();
     }
@@ -1068,7 +1431,7 @@ vitox_substitute(vita3k/util/src/net_utils.cpp m9a4_net_utils.cpp
     if (GetAdaptersInfo(pAdapterInfo, &ulOutBufLen) == ERROR_BUFFER_OVERFLOW) {
         free(pAdapterInfo);
         pAdapterInfo = (IP_ADAPTER_INFO *)malloc(ulOutBufLen);
-        if (pAdapterInfo == NULL) {
+        if (pAdapterInfo == nullptr) {
             LOG_CRITICAL("Error allocating memory needed to call GetAdaptersinfo");
             return ret_addrs();
         }
@@ -1134,7 +1497,13 @@ vitox_substitute(vita3k/util/src/net_utils.cpp m9a4_net_utils.cpp
     } else {
         LOG_CRITICAL("GetAdaptersAddresses failed with error: {}", dwRetVal);
     }
-    free(pAddresses);]=])
+    free(pAddresses);]=]
+# upstream-sync: upstream now frees its GetAdaptersInfo buffer after the block Vitox replaced
+[=[    free(pAddresses);
+    free(pAdapterInfo);
+]=]
+[=[    free(pAddresses);
+]=])
 # SceSsl / SceHttp / http.cpp: <openssl/ssl.h> + <openssl/err.h> resolve to the offline stand-in (compat/openssl-offline)
 set_property(SOURCE "${VITA3K}/vita3k/modules/SceSsl/SceSsl.cpp" "${VITA3K}/vita3k/modules/SceHttp/SceHttp.cpp"
     "${VITA3K}/vita3k/http/src/http.cpp" "${VITOX_M3}/compat/vitox_ssl_offline.cpp"
@@ -1165,12 +1534,100 @@ message(STATUS "Vitox hle: module_parent.cpp(shim: selected NID tables) load_mod
 # owns its VkInstance/VkDevice. VULKAN_HPP_ENABLE_DYNAMIC_LOADER_TOOL=0 removes vulkan-hpp's
 # vulkan-1.dll loader entirely (no global Vulkan loader dependency).
 vitox_substitute(vita3k/renderer/src/vulkan/renderer.cpp vk_renderer.cpp
+[=[    features.use_mask_bit = true;
+]=]
+[=[    features.use_mask_bit = !::vitox_mask_emulation_off; // Vitox 0.3.3.2 DIAGNOSTIC (texdiag 35): set by the launcher before renderer::init
+]=]
+[=[            delete callback->callback;
+    }
+
+    context = nullptr;
+]=]
+[=[            delete callback->callback;
+    }
+
+    // Vitox 0.2.0.78 (every game session left ~0.8 GB of GPU memory behind; the 4th or 5th game in one run of the app would
+    // hit the 5 GB limit): the render context is owned by a unique_ptr inside the guest's SceGxmContext, which lives in
+    // guest memory and is never destructed when a session is torn down, so its six stream/uniform ring buffers were
+    // never freed (and kept their D3D12 heaps alive after the device was destroyed). A game that destroyed its context
+    // itself has already set this pointer to null (handle_destroy_context).
+    delete context;
+    context = nullptr;
+]=]
+[=[    pipeline_cache.cleanup();
+
+    for (int i = 0; i < MAX_FRAMES_RENDERING; i++)
+        frames[i].destroy_queue.destroy_objects();
+
+    screen_renderer.cleanup();
+
+    overlay_renderer.destroy();
+
+    surface_cache.cleanup();
+
+    texture_cache.cleanup();
+]=]
+[=[    LOG_INFO("Vitox cleanup step: begin | {}", vitox_gpu_mem_text());
+    pipeline_cache.cleanup();
+    LOG_INFO("Vitox cleanup step: pipeline cache | {}", vitox_gpu_mem_text());
+
+    for (int i = 0; i < MAX_FRAMES_RENDERING; i++)
+        frames[i].destroy_queue.destroy_objects();
+    LOG_INFO("Vitox cleanup step: destroy queues | {}", vitox_gpu_mem_text());
+
+    screen_renderer.cleanup();
+
+    overlay_renderer.destroy();
+    LOG_INFO("Vitox cleanup step: screen + overlay renderer | {}", vitox_gpu_mem_text());
+
+    surface_cache.cleanup();
+    LOG_INFO("Vitox cleanup step: surface cache | {}", vitox_gpu_mem_text());
+
+    texture_cache.cleanup();
+    LOG_INFO("Vitox cleanup step: texture cache | {}", vitox_gpu_mem_text());
+]=]
+[=[    mapped_memories.clear();
+    buffer_trapping.trapped_buffers.clear();
+
+    default_image.destroy();
+    default_buffer.destroy();
+]=]
+[=[    mapped_memories.clear();
+    buffer_trapping.trapped_buffers.clear();
+    LOG_INFO("Vitox cleanup step: mapped memories | {}", vitox_gpu_mem_text());
+
+    default_image.destroy();
+    default_buffer.destroy();
+]=]
+[=[    allocator.destroy();
+
+    vkutil::deinit();
+
+    device.destroy();
+]=]
+[=[    {
+        // Vitox 0.2.0.77 DIAGNOSTIC: what the allocator still holds right before it is destroyed (= never freed objects)
+        const vma::TotalStatistics vitox_st = allocator.calculateStatistics();
+        LOG_INFO("Vitox cleanup step: before allocator.destroy: VMA still holds {} allocations, {:.1f} MiB in {} blocks ({:.1f} MiB) | {}", vitox_st.total.statistics.allocationCount,
+            vitox_st.total.statistics.allocationBytes / 1048576.0, vitox_st.total.statistics.blockCount, vitox_st.total.statistics.blockBytes / 1048576.0, vitox_gpu_mem_text());
+    }
+    allocator.destroy();
+    LOG_INFO("Vitox cleanup step: allocator destroyed | {}", vitox_gpu_mem_text());
+
+    vkutil::deinit();
+
+    device.destroy();
+    LOG_INFO("Vitox cleanup step: device destroyed | {}", vitox_gpu_mem_text());
+]=]
 [=[#include <renderer/functions.h>
 ]=]
 [=[#include <renderer/functions.h>
 #ifdef VITOX_UWP
 #include <vitox_vk_entry.h> // Vitox shim (M6B)
 #endif
+#include <string>
+std::string vitox_gpu_mem_text(); // Vitox 0.2.0.77 DIAGNOSTIC (vitox_homebrew_launcher.cpp)
+extern "C" bool vitox_mask_emulation_off; // Vitox 0.3.3.2 DIAGNOSTIC (texdiag 35, vitox_homebrew_launcher.cpp)
 ]=]
 [=[#else
         VULKAN_HPP_DEFAULT_DISPATCHER.init();
@@ -1408,16 +1865,26 @@ vitox_substitute(vita3k/renderer/src/vulkan/screen_renderer.cpp m6c_screen_rende
 # pipeline_cache.cpp: the only SDL use in the Vulkan backend is SDL_GetNumLogicalCPUCores() (worker count
 # for async pipeline compilation) -> std::thread::hardware_concurrency(), the same value on Windows.
 vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cpp
+[=[#include <renderer/vulkan/pipeline_cache.h>
+]=]
+[=[#include <renderer/vulkan/pipeline_cache.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.3.9 DIAGNOSTIC (texdiag 48)
+]=]
+[=[    if (is_fragment_disabled && state.features.use_mask_bit) {]=]
+[=[    const bool vitox_mask_test = state.features.use_mask_bit && ::vitox_texdiag_mode != 48; // Vitox 0.3.3.9 DIAGNOSTIC: 48 = depth-only draws without the mask test shader (before ea14eb2a)
+    if (is_fragment_disabled && vitox_mask_test) {]=]
+[=[    const uint32_t shader_stage_count = is_fragment_disabled && !state.features.use_mask_bit ? 1U : 2U;]=]
+[=[    const uint32_t shader_stage_count = is_fragment_disabled && !vitox_mask_test ? 1U : 2U;]=]
 # STUTTER (0.0.24.171, user-chosen option 3): upstream compiles pipelines already listed in the saved pipeline cache
 # synchronously on the render thread ("creation time almost instantaneous"). On Xbox the D3D12 driver still compiles each PSO
 # to GPU code, so every known pipeline stalled a frame at first use per session. Known pipelines now take the async path too
 # (draws using a pipeline still compiling are skipped for a frame or two); upstream's consider_for_async exemptions remain.
-[=[    const bool compile_pipeline_async = !already_in_cache && consider_for_async && use_async_compilation;
+[=[    const bool compile_pipeline_async = !maskupdate && !context.shader_hints.masked_framebuffer_fetch && !already_in_cache && consider_for_async && use_async_compilation;
 ]=]
 [=[#ifdef VITOX_UWP
-    const bool compile_pipeline_async = consider_for_async && use_async_compilation; // Vitox 0.0.24.171: also when already_in_cache
+    const bool compile_pipeline_async = !maskupdate && !context.shader_hints.masked_framebuffer_fetch && consider_for_async && use_async_compilation; // Vitox 0.0.24.171: also when already_in_cache
 #else
-    const bool compile_pipeline_async = !already_in_cache && consider_for_async && use_async_compilation;
+    const bool compile_pipeline_async = !maskupdate && !context.shader_hints.masked_framebuffer_fetch && !already_in_cache && consider_for_async && use_async_compilation;
 #endif
 ]=]
 # M9A.10 FIX (0.0.24.169): precompile_shader() loads "vk<CURRENT_VERSION>-<hash>.spv" from the disk cache and uses it directly;
@@ -1426,7 +1893,7 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 [=[    const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
 ]=]
 [=[#ifdef VITOX_UWP
-    const std::string shader_file_name = fmt::format("vk{}vx164-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash)); // Vitox M9A.10 (0.0.24.169)
+    const std::string shader_file_name = fmt::format("vk{}vx169-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash)); // Vitox M9A.10 (0.0.24.169)
 #else
     const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
 #endif
@@ -1441,23 +1908,6 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 #ifdef VITOX_UWP
 #include <vitox_m7b6_diag.h> // Vitox M7B.6 diagnostic (logging only)
 #endif]=]
-[=[    if (maskupdate)
-        LOG_WARN_ONCE("Mask not implemented in the vulkan renderer!");
-]=]
-[=[    if (maskupdate)
-        LOG_WARN_ONCE("Mask not implemented in the vulkan renderer!");
-#ifdef VITOX_UWP
-    {
-        // Vitox M7B.6 DIAGNOSTIC: the SPIR-V this GXP converts to, recomputed with the same call load_spirv_shader makes
-        // (no dumper: nothing is cached or written), logged as GLSL. The module actually used is still created below.
-        static unsigned vitox_n = 0;
-        if (vitox_m7b6_diag_enabled() && vitox_n++ < 4) {
-            const shader::GeneratedShader vitox_gen = shader::convert_gxp(*program, hex_string(hash), state.features, shader::Target::SpirVVulkan, hints, maskupdate);
-            vitox_m7b6_log_shader(is_vertex, hex_string(hash), vitox_gen.spirv);
-        }
-    }
-#endif
-]=]
 [=[    render_passes_map[format] = state.device.createRenderPass(pass_info);
 ]=]
 [=[    render_passes_map[format] = state.device.createRenderPass(pass_info);
@@ -1468,7 +1918,14 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 ]=]
 [=[    const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
 ]=]
-[=[    const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
+[=[    // Vitox 0.3.3.20 DIAGNOSTIC: which pipelines Dozen takes long to build (start + end with the program hashes)
+    const auto vitox_pso_t0 = std::chrono::steady_clock::now();
+    LOG_INFO("Vitox pso begin vs {} fs {} | frag_disabled {} fb_fetch {} interlock {} discard {} | prim {}", hex_string(vertex_program.hash).substr(0, 8),
+        hex_string(fragment_program.hash).substr(0, 8), is_fragment_disabled, gxm_fragment_shader->is_frag_color_used(), use_shader_interlock,
+        gxm_fragment_shader->is_discard_used(), static_cast<int>(type));
+    const auto result = state.device.createGraphicsPipeline(pipeline_cache, pipeline_info);
+    LOG_INFO("Vitox pso end vs {} fs {} in {:.1f} ms", hex_string(vertex_program.hash).substr(0, 8), hex_string(fragment_program.hash).substr(0, 8),
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vitox_pso_t0).count());
 #ifdef VITOX_UWP
     // Vitox M7B.6 DIAGNOSTIC: the exact create-info this pipeline got, plus the GXM inputs that chose it.
     // 0.0.24.51: formatted only when the diagnostic is enabled, and only from the record prefix (record_pipeline_len):
@@ -1525,7 +1982,7 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 # (0.0.24.170: the diagnostic pairs of an M9A.10 block were removed here; the pairs below are older fixes)
 [=[    const std::string shader_version = fmt::format("vk{}", shader::CURRENT_VERSION);]=]
 [=[#ifdef VITOX_UWP
-    const std::string shader_version = fmt::format("vk{}vx164", shader::CURRENT_VERSION); // Vitox M9A.10: bump with Vita3K-side shader changes (0.0.24.164: exact uniform copy)
+    const std::string shader_version = fmt::format("vk{}vx169", shader::CURRENT_VERSION); // Vitox M9A.10: bump with Vita3K-side shader changes (0.0.24.164: exact uniform copy)
 #else
     const std::string shader_version = fmt::format("vk{}", shader::CURRENT_VERSION);
 #endif]=]
@@ -1568,9 +2025,9 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 #endif
     return result.value;
 ]=]
-[=[    const vk::RenderPass render_pass = use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass;
+[=[    const vk::RenderPass render_pass = maskupdate ? retrieve_mask_render_pass() : (use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass);
 ]=]
-[=[    const vk::RenderPass render_pass = use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass;
+[=[    const vk::RenderPass render_pass = maskupdate ? retrieve_mask_render_pass() : (use_shader_interlock ? context.current_shader_interlock_pass : context.current_render_pass);
 #ifdef VITOX_UWP
     // Vitox 0.0.24.173: the parameters of this render pass, for the pre-warm recipe (only reached when the pipeline is not built yet)
     vitox_prewarm::RenderPassParams vitox_rp{};
@@ -1641,8 +2098,7 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
             });
     } };
 #endif
-]=]
-)
+]=])
 # ---- 0.0.24.51 (M9A.6) DIAGNOSTIC (logging only): a failed texture image creation throws vk::SystemError out of
 # VKTextureCache, which ended the process with SIGABRT and no record (Gravity Rush, 0.0.24.50). Log the create-info, the
 # result and what the device reports for that format, then rethrow: the behaviour stays upstream's.
@@ -1654,6 +2110,57 @@ vitox_substitute(vita3k/renderer/src/vulkan/pipeline_cache.cpp pipeline_cache.cp
 # converts it (texture/cache.cpp below). Surface-to-guest-memory sync needs memory mapping, which is disabled here.
 # Devices with A2R10G10B10 keep upstream's path exactly. Upstream never produces A2B10G10R10 itself.
 vitox_substitute(vita3k/renderer/src/vulkan/texture.cpp m9a6_vk_texture.cpp
+[=[    if (lookup_result.has_value()) {
+        // get the sampler now
+]=]
+[=[    if (::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0) // Vitox 0.2.0.59 DIAGNOSTIC window
+        LOG_INFO("Vitox scenediag: TEX scene {} unit {} addr 0x{:08X} {}x{} format 0x{:08X} type 0x{:X} mips {} -> {} | uaddr {} vaddr {} min {} mag {} mipf {} bias {} lod {},{}", context.scene_timestamp, index,
+            texture.data_addr << 2, gxm::get_width(texture), gxm::get_height(texture), static_cast<uint32_t>(format), static_cast<uint32_t>(texture.texture_type()),
+            texture.true_mip_count(), !lookup_result.has_value() ? "guest memory" : is_depth_surface ? "depth-stencil surface" : "colour surface",
+            static_cast<uint32_t>(texture.uaddr_mode), static_cast<uint32_t>(texture.vaddr_mode), static_cast<uint32_t>(texture.min_filter), static_cast<uint32_t>(texture.mag_filter),
+            static_cast<uint32_t>(texture.mip_filter), static_cast<uint32_t>(texture.lod_bias), static_cast<uint32_t>(texture.lod_min0), static_cast<uint32_t>(texture.lod_min1)); // 0.2.0.66: sampler state
+    if (lookup_result.has_value()) {
+        // get the sampler now
+]=]
+[=[void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config) {
+]=]
+[=[// Vitox 0.2.0.56 macrotile replay (m7b6_context.cpp): while a scene is replayed per macrotile, most draws fall outside
+// the current macrotile and are skipped. A texture set for a skipped draw must not cost a render-target copy, so the
+// sync is deferred until a draw is really executed (vulkan::draw calls vitox_mt_flush_textures).
+} // namespace renderer::vulkan
+extern bool vitox_mt_active;
+extern uint32_t vitox_mt_deferred_mask;
+#include <atomic>
+extern std::atomic<int> vitox_scene_diag_frames; // Vitox 0.2.0.53 DIAGNOSTIC (m6c_transfer.cpp)
+namespace renderer::vulkan {
+static SceGxmTexture vitox_mt_deferred[SCE_GXM_MAX_TEXTURE_UNITS * 2];
+static bool vitox_mt_flushing = false;
+void vitox_mt_flush_textures(VKContext &context, MemState &mem, const Config &config, uint32_t vertex_count, uint32_t fragment_count) {
+    if (!::vitox_mt_deferred_mask)
+        return;
+    vitox_mt_flushing = true;
+    for (std::size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS * 2; i++) {
+        const bool used = i < SCE_GXM_MAX_TEXTURE_UNITS ? i < fragment_count : (i - SCE_GXM_MAX_TEXTURE_UNITS) < vertex_count;
+        if (used && (::vitox_mt_deferred_mask & (1u << i))) {
+            sync_texture(context, mem, i, vitox_mt_deferred[i], config);
+            ::vitox_mt_deferred_mask &= ~(1u << i);
+        }
+    }
+    vitox_mt_flushing = false;
+}
+
+void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTexture texture, const Config &config) {
+    if (::vitox_mt_active && !vitox_mt_flushing && index < SCE_GXM_MAX_TEXTURE_UNITS * 2) {
+        vitox_mt_deferred[index] = texture;
+        ::vitox_mt_deferred_mask |= 1u << index;
+        return;
+    }
+]=]
+[=[void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
+]=]
+[=[void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
+    ::vitox_tex_generation++; // Vitox 0.2.0.49: a new image/view may reuse a freed handle value; scene.cpp rewrites descriptors once
+]=]
 # (0.0.24.170: the diagnostic pairs of an M9A.10 block were removed here; the pairs below are older fixes)
 [=[    support_a2rgb10 = static_cast<bool>(a2rgb10_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 ]=]
@@ -1816,8 +2323,178 @@ static bool vitox_can_sample(vk::PhysicalDevice pd, vk::Format f) {
 
 static vk::Format linear_to_srgb(const vk::Format format) {
 ]=]
+[=[#include <vkutil/vkutil.h>
+]=]
+[=[#include <vkutil/vkutil.h>
+uint32_t vitox_lod_skip_levels(const SceGxmTexture &t); // Vitox 0.2.0.5, m9a6_texture_cache.cpp
+extern int vitox_texdiag_mode; // Vitox 0.2.0.13 DIAGNOSTIC (m9a6_texture_cache.cpp)
+#include <atomic>
+extern std::atomic<uint64_t> vitox_tex_generation; // Vitox 0.2.0.49 (m7b6_vk_scene.cpp)
+extern bool vitox_cur_streamed; // Vitox 0.2.0.27 DIAGNOSTIC mode 16 (m9a6_texture_cache.cpp)
+extern uint32_t vitox_cur_basefmt; // Vitox 0.2.0.30 DIAGNOSTIC modes 18-21
+extern "C" bool vitox_lbp_compat; // Vitox 0.3.1.9: LittleBigPlanet PS Vita page-table workaround (set by the launcher)
+extern "C" bool vitox_lbp_compat_off; // Vitox 0.3.2.8: texdiag 38 turns the workaround off (diagnostic)
+]=]
+[=[    const uint16_t mip_count = renderer::texture::get_upload_mip(gxm_texture.true_mip_count(), width, height);
+]=]
+[=[    // Vitox 0.2.0.5 (Killzone Mercenary streamed textures): the image starts at the first loaded level (lod_min)
+    const uint32_t vitox_skip = vitox_lod_skip_levels(gxm_texture);
+    const uint16_t mip_count = static_cast<uint16_t>(renderer::texture::get_upload_mip(gxm_texture.true_mip_count(), width, height) - vitox_skip);
+    width = std::max(width >> vitox_skip, 1U);
+    height = std::max(height >> vitox_skip, 1U);
+]=]
+[=[        .minLod = static_cast<float>(texture.true_lod_min()),
+]=]
+[=[        // Vitox 0.2.0.24: the levels above lod_min are already cut from the image (vitox_lod_skip_levels)
+        .minLod = std::max(0.0f, static_cast<float>(texture.true_lod_min()) - static_cast<float>(vitox_lod_skip_levels(texture))),
+]=]
+[=[    current_texture->memory_needed = align(memory_needed, 16);
+]=]
+[=[    // Vitox 0.2.0.13 DIAGNOSTIC mode 9: room for the D3D12-aligned upload layout (512-byte offsets, 256-byte row pitch)
+    if (::vitox_texdiag_mode == 9)
+        memory_needed += (is_cube ? 6u : 1u) * (2u * height * 256u + (mip_count + 1u) * 512u);
+    current_texture->memory_needed = align(memory_needed, 16);
+]=]
+[=[    if (staging_buffer.used_so_far + upload_size > staging_buffer.buffer.size) {
+        LOG_ERROR("Staging buffer size left ({}) is too small for texture size {}!", staging_buffer.buffer.size - staging_buffer.used_so_far, upload_size);
+        return;
+    }
+
+    memcpy(static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far, text_data, upload_size);
+]=]
+[=[    { // Vitox 0.3.0.8 (Persona 5 Dancing in Starlight crash in 60 FPS mode): the game copies the frame into a buffer, samples it
+      // as a texture and frees the buffer; with the guest running ahead of the render thread the block is already unmapped when
+      // the texture is uploaded -> read access violation in this memcpy. An unreadable source uploads black instead.
+        extern bool vitox_host_readable(const void *p, size_t n);
+        if (upload_size && !vitox_host_readable(text_data, upload_size)) {
+            static thread_local std::vector<uint8_t> vitox_zero;
+            vitox_zero.assign(upload_size, 0);
+            text_data = vitox_zero.data();
+            static int vitox_logged = 0;
+            if (vitox_logged < 8 && ++vitox_logged)
+                LOG_WARN("Vitox 0.3.0.8: texture source {} ({} bytes) is not mapped any more (freed by the guest) - uploaded black", pixels, upload_size);
+        }
+    }
+    // Vitox 0.2.0.13 DIAGNOSTIC mode 9 (was the 0.1.1.14 experiment): stage in the D3D12 layout so Dozen issues one direct
+    // CopyTextureRegion (512-byte aligned offset, 256-byte aligned row pitch) instead of its emulated copy
+    uint32_t vitox_row_length = pixels_per_stride;
+    bool vitox_padded = false;
+    if (::vitox_texdiag_mode == 9) {
+        const bool vitox_bc = gxm::is_bcn_format(base_format);
+        uint32_t unit = 0, unit_w = 1, rows = height, row_bytes = 0;
+        if (vitox_bc) {
+            unit = gxm::bits_per_pixel(base_format) * 16 / 8;
+            unit_w = 4;
+            rows = buffer_height / 4;
+            row_bytes = pixels_per_stride / 4 * unit;
+        } else if (!renderer::texture::is_astc_format(base_format)) {
+            unit = (gxm::bits_per_pixel(base_format) + 7) >> 3;
+            rows = height;
+            row_bytes = pixels_per_stride * unit;
+        }
+        if (unit && (256u % unit) == 0 && row_bytes && static_cast<vk::DeviceSize>(row_bytes) * rows == upload_size) {
+            const uint32_t pitch = align(row_bytes, 256u);
+            const vk::DeviceSize start = align(staging_buffer.used_so_far, static_cast<vk::DeviceSize>(512));
+            const vk::DeviceSize padded = static_cast<vk::DeviceSize>(pitch) * rows;
+            if (start + padded <= staging_buffer.buffer.size) {
+                staging_buffer.used_so_far = start;
+                uint8_t *dst = static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + start;
+                const uint8_t *src = static_cast<const uint8_t *>(text_data);
+                for (uint32_t r = 0; r < rows; r++)
+                    memcpy(dst + static_cast<size_t>(r) * pitch, src + static_cast<size_t>(r) * row_bytes, row_bytes);
+                upload_size = padded;
+                vitox_row_length = pitch / unit * unit_w;
+                vitox_padded = true;
+            }
+        }
+    }
+    if (!vitox_padded) {
+    if (staging_buffer.used_so_far + upload_size > staging_buffer.buffer.size) {
+        LOG_ERROR("Staging buffer size left ({}) is too small for texture size {}!", staging_buffer.buffer.size - staging_buffer.used_so_far, upload_size);
+        return;
+    }
+
+    memcpy(static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far, text_data, upload_size);
+    }
+    if (::vitox_texdiag_mode == 11 || (::vitox_texdiag_mode == 16 && ::vitox_cur_streamed)) // Vitox 0.2.0.17/0.2.0.27 DIAGNOSTIC: flat constant (mode 16: streamed textures only)
+        memset(static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far, 0x80, upload_size);
+    if (::vitox_lbp_compat && !::vitox_lbp_compat_off && (::vitox_cur_basefmt & 0xFF000000u) == 0x0C000000u && upload_size == 256u * 256u * 4u) {
+        // Vitox 0.3.1.9 WORKAROUND (LittleBigPlanet PS Vita): the game draws its materials through a virtual-texture page table
+        // (256x256 U8U8U8U8: tile column, tile row, 0xFF, 0xFF per resident page) and only ever marks the sticker pages
+        // resident here, so every other material - the paper backdrop - read "not resident" and drew black (the request
+        // path that should stream them is not understood yet). Empty entries are filled with a resident entry that points
+        // outside the atlas, which shows the plain material without a sticker. Only applied when every filled entry looks
+        // like a page entry, so other 256x256 RGBA textures are left alone.
+        uint32_t *vitox_t = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far);
+        bool vitox_table = true;
+        uint32_t vitox_filled = 0;
+        for (uint32_t i = 0; i < 256u * 256u && vitox_table; ++i) {
+            const uint32_t v = vitox_t[i];
+            if (!v)
+                continue;
+            // guest order is B G R A (column, row, 0xFF, 0xFF); the upload may already be swizzled to R G B A
+            const uint32_t b0 = v & 0xFFu, b1 = (v >> 8) & 0xFFu, b2 = (v >> 16) & 0xFFu, b3 = v >> 24;
+            vitox_table = b3 == 0xFFu && b1 < 16u && ((b2 == 0xFFu && b0 < 16u) || (b0 == 0xFFu && b2 < 16u));
+            ++vitox_filled;
+        }
+        if (vitox_table && vitox_filled) {
+            for (uint32_t i = 0; i < 256u * 256u; ++i)
+                if (!vitox_t[i])
+                    vitox_t[i] = 0xFFFF00FFu; // bytes FF 00 FF FF (the same in both channel orders)
+            static int vitox_logged = 0;
+            if (vitox_logged < 4 && ++vitox_logged)
+                LOG_INFO("Vitox 0.3.1.9 LBP page table: {} resident entries, the empty ones filled", vitox_filled);
+        }
+    }
+    if (::vitox_texdiag_mode >= 18 && ::vitox_texdiag_mode <= 21) { // Vitox 0.2.0.30 DIAGNOSTIC: paint one texture class magenta
+        const uint32_t vitox_of = ::vitox_cur_basefmt & 0xFF000000u;
+        const bool vitox_bc = vitox_of >= 0x85000000u && vitox_of <= 0x8B000000u;
+        const bool vitox_pvr = vitox_of >= 0x80000000u && vitox_of <= 0x83000000u;
+        const bool vitox_hit = ::vitox_texdiag_mode == 18 ? ::vitox_cur_streamed
+            : ::vitox_texdiag_mode == 19 ? (vitox_bc && !::vitox_cur_streamed)
+            : ::vitox_texdiag_mode == 20 ? vitox_pvr
+                                         : (!vitox_bc && !vitox_pvr);
+        if (vitox_hit) {
+            uint8_t *vitox_dst = static_cast<uint8_t *>(staging_buffer.buffer.mapped_data) + staging_buffer.used_so_far;
+            const uint32_t vitox_uf = static_cast<uint32_t>(base_format) & 0xFF000000u;
+            static const uint8_t vitox_bc1[8] = { 0x1F, 0xF8, 0x1F, 0xF8, 0, 0, 0, 0 };
+            static const uint8_t vitox_bc2[16] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0xF8, 0x1F, 0xF8, 0, 0, 0, 0 };
+            static const uint8_t vitox_bc3[16] = { 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0x1F, 0xF8, 0x1F, 0xF8, 0, 0, 0, 0 };
+            static const uint8_t vitox_rgba[4] = { 0xFF, 0x00, 0xFF, 0xFF };
+            const uint8_t *vitox_pat = nullptr;
+            size_t vitox_n = 0;
+            if (vitox_uf == 0x85000000u) { vitox_pat = vitox_bc1; vitox_n = 8; }
+            else if (vitox_uf == 0x86000000u) { vitox_pat = vitox_bc2; vitox_n = 16; }
+            else if (vitox_uf == 0x87000000u) { vitox_pat = vitox_bc3; vitox_n = 16; }
+            else if (vitox_uf == 0x0C000000u) { vitox_pat = vitox_rgba; vitox_n = 4; }
+            if (vitox_pat) {
+                for (size_t i = 0; i + vitox_n <= upload_size; i += vitox_n)
+                    memcpy(vitox_dst + i, vitox_pat, vitox_n);
+            } else
+                memset(vitox_dst, 0xFF, upload_size);
+        }
+    }
+]=]
+[=[        .bufferRowLength = pixels_per_stride,
+]=]
+[=[        .bufferRowLength = vitox_row_length, // Vitox 0.2.0.13 (mode 9)
+]=]
+[=[    if (renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+]=]
+[=[    // Vitox 0.2.0.16 DIAGNOSTIC mode 10: never serve a texture from the surface cache (always guest memory)
+    const bool vitox_skip_surface = ::vitox_texdiag_mode == 10 || (::vitox_texdiag_mode == 12 && gxm::get_width(texture) * gxm::get_height(texture) <= 32768u); // Vitox 0.2.0.18: mode 12 = small textures from memory only
+    if (!vitox_skip_surface && renderer::texture::convert_base_texture_format_to_base_color_format(base_format, format_target_of_texture)) {
+]=]
+[=[    if (!lookup_result.has_value() && is_depth_stencil_compatible_format(base_format, is_depth_surface)) {
+]=]
+[=[    if (!vitox_skip_surface && !lookup_result.has_value() && is_depth_stencil_compatible_format(base_format, is_depth_surface)) {
+]=]
+[=[    if (gxm::is_bcn_format(base_format) && !support_dxt)
+]=]
+[=[    if (gxm::is_bcn_format(base_format) && (!support_dxt || ::vitox_texdiag_mode == 13 || ::vitox_texdiag_mode == 14)) // Vitox 0.2.0.23: modes 13/14 decode BC on the CPU
+]=]
 )
-vitox_substitute(vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp m9a6_gxm_to_vulkan.cpp
+vitox_substitute(vita3k/renderer/src/vulkan/gxm_to_vulkan.cpp m9a6_gxm_to_vulkan.cpp # upstream-sync: fans keep eTriangleFan (draw() turns expanded fans into lists itself)
 [=[    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
         return vk::Format::eR4G4B4A4UnormPack16;
 ]=]
@@ -1841,14 +2518,220 @@ bool vitox_a2rgb10_fallback = false;
 [=[#include "../texture/astc_formats.inc"]=]
 "#include \"${VITA3K}/vita3k/renderer/src/texture/astc_formats.inc\" // Vitox: patched copy lives elsewhere")
 vitox_substitute(vita3k/renderer/src/texture/cache.cpp m9a6_texture_cache.cpp
+[=[#include <xxhash.h>
+]=]
+[=[#include <xxhash.h>
+// Vitox 0.2.0.42 PERF DIAGNOSTIC: render-thread time per category, logged every 5 s by vitox_prof_report()
+#include <atomic>
+#include <chrono>
+struct VitoxProfSlot { std::atomic<uint64_t> ns{ 0 }, n{ 0 }, bytes{ 0 }; };
+VitoxProfSlot vitox_prof[9]; // 0 draw, 1 texture bind, 2 texture hash, 3 texture upload, 4 pipeline, 5 descriptors, 6 vertex streams, 7 drawIndexed, 8 index upload
+struct VitoxProfScope {
+    int s;
+    uint64_t b;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~VitoxProfScope() {
+        vitox_prof[s].ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        vitox_prof[s].n++;
+        vitox_prof[s].bytes += b;
+    }
+};
+void vitox_prof_add_draw(uint64_t ns) {
+    vitox_prof[0].ns += ns;
+    vitox_prof[0].n++;
+}
+void vitox_prof_add(int slot, uint64_t ns) {
+    vitox_prof[slot].ns += ns;
+    vitox_prof[slot].n++;
+}
+void vitox_prof_report() {
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next)
+        return;
+    next = now + std::chrono::seconds(5);
+    static const char *names[9] = { "draw", "tex bind", "tex hash", "tex upload", "pipeline", "descriptors", "vertex streams", "drawIndexed", "indices" };
+    std::string r;
+    for (int i = 0; i < 9; i++)
+        r += fmt::format(" | {} {:.0f}ms/{} {:.1f}MB", names[i], vitox_prof[i].ns.exchange(0) / 1e6, vitox_prof[i].n.exchange(0), vitox_prof[i].bytes.exchange(0) / 1048576.0);
+    LOG_INFO("Vitox renderprof 5s{}", r);
+}
+]=]
+[=[uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, const MemState &mem) {
+]=]
+[=[uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, const MemState &mem) {
+    VitoxProfScope vitox_ps{ 2, texture_size }; // Vitox 0.2.0.42 PERF
+]=]
+[=[void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem) {
+    R_PROFILE(__func__);
+]=]
+[=[void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemState &mem) {
+    R_PROFILE(__func__);
+    VitoxProfScope vitox_ps{ 1, 0 }; // Vitox 0.2.0.42 PERF
+]=]
+[=[            upload_texture(gxm_texture, mem);
+]=]
+[=[            { VitoxProfScope vitox_ps{ 3, 0 }; // Vitox 0.2.0.42 PERF
+            const auto vitox_up0 = std::chrono::steady_clock::now(); // 0.2.0.75 DIAGNOSTIC: which uploads are slow
+            upload_texture(gxm_texture, mem);
+            const double vitox_up_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vitox_up0).count();
+            static int vitox_up_logged = 0;
+            if (vitox_up_ms > 3.0 && vitox_up_logged < 400 && ++vitox_up_logged)
+                LOG_INFO("Vitox slowupload {:.1f} ms a{:08X} {}x{} f{:X} type {:X} mips {}", vitox_up_ms, gxm_texture.data_addr << 2, gxm::get_width(gxm_texture), gxm::get_height(gxm_texture),
+                    static_cast<uint32_t>(gxm::get_format(gxm_texture)), static_cast<uint32_t>(gxm_texture.texture_type()), gxm_texture.true_mip_count());
+            }
+]=]
 [=[#include <util/log.h>
 ]=]
 [=[#include <util/log.h>
 
 extern bool vitox_a2rgb10_fallback; // Vitox M9A.6 compat, defined in m9a6_gxm_to_vulkan.cpp
+// Vitox 0.2.0.2 DIAGNOSTIC (Killzone Mercenary texture corruption): set per session by the launcher from homebrewitox-texdiag.txt
+// 0 = upstream; 1 = re-upload a cached texture on every bind; 2 = change detection hashes all mips (not only the first)
+int vitox_texdiag_mode = 0;
+bool vitox_cur_streamed = false; // Vitox 0.2.0.27: the texture being uploaded starts at level lod_min > 0
+uint32_t vitox_cur_basefmt = 0; // Vitox 0.2.0.30: guest base format of the texture being uploaded
+extern "C" bool vitox_lbp_compat = false; // Vitox 0.3.1.9 (see the upload workaround in texture.cpp)
+extern "C" bool vitox_lbp_compat_off = false; // Vitox 0.3.2.8: texdiag 38 (C linkage: set from the extern "C" launcher)
+// Vitox 0.2.0.3 DIAGNOSTIC mode 3: every newly uploaded texture's first mip is appended once to vitox_texdump_path:
+// "VTXD" v1, 16 B SceGxmTexture, u32 base_format, upload_format, width, height, pixels_per_stride, memory_height, bpp,
+// raw_size, out_size, then the raw guest bytes (first mip) and the converted bytes handed to upload_texture_impl
+#include <cstdio>
+#include <set>
+#include <string>
+std::string vitox_texdump_path;
+// Vitox 0.2.0.5/0.2.0.24 (Killzone Mercenary corrupted textures): lod_min (lod_min0 | lod_min1 << 2) is the first mip
+// level the game has loaded. It streams its textures: the levels above lod_min hold other data until they arrive, then
+// lod_min is lowered. Upstream only clamped the sampler (not honoured here: level 0 garbage was sampled, different every
+// run). Textures now start at level lod_min (0.2.0.5 wrongly read lod_min as 2.2 fixed point: gameplay textures whose
+// level 1 was not loaded yet stayed garbage). Mode 4 = upstream, for comparison.
+// Vitox 0.2.0.64: lod_min is (lod_min0 << 2) | lod_min1 - lod_min1 holds the LOW two bits (as in the Vita3K+ fork, nckstwrt,
+// commit 98d04579 "LOD Fixes"). Upstream and 0.2.0.24 read it the other way round, so Killzone's partly streamed
+// textures (true lod_min 1: everything but the top level is resident) were shown from level 4, at 1/16 resolution, for
+// the ~10 s until the top level arrived ("textures take a while to load"). Checked on the console with a mip-chain
+// consistency test (0.2.0.63 "Vitox texlev"): level 0 unrelated to level 1, levels 1.. consistent.
+uint32_t vitox_lod_min_levels(const SceGxmTexture &t) { return static_cast<uint32_t>((t.lod_min0 << 2) | t.lod_min1); }
+uint32_t vitox_lod_skip_levels(const SceGxmTexture &t) {
+    if (vitox_texdiag_mode == 4 || vitox_lod_min_levels(t) == 0 || t.mip_count == 0xF)
+        return 0;
+    const SceGxmTextureType type = t.texture_type();
+    if (type == SCE_GXM_TEXTURE_CUBE || type == SCE_GXM_TEXTURE_CUBE_ARBITRARY || type == SCE_GXM_TEXTURE_LINEAR_STRIDED)
+        return 0;
+    const SceGxmTextureBaseFormat bf = gxm::get_base_format(gxm::get_format(t));
+    if (gxm::bits_per_pixel(bf) < 8 && !gxm::is_block_compressed_format(bf))
+        return 0; // P4: no byte-sized texel, keep upstream
+    const uint32_t mips = renderer::texture::get_upload_mip(static_cast<uint16_t>(t.true_mip_count()), static_cast<uint16_t>(gxm::get_width(t)), static_cast<uint16_t>(gxm::get_height(t)));
+    if (mips <= 1)
+        return 0;
+    return std::min<uint32_t>(vitox_lod_min_levels(t), mips - 1);
+}
+// byte offset of level `skip` (and that level's size), with the layout rules of TextureCache::upload_texture
+uint32_t vitox_lod_skip_offset(const SceGxmTexture &t, uint32_t skip, uint32_t *level_size) {
+    const SceGxmTextureBaseFormat bf = gxm::get_base_format(gxm::get_format(t));
+    const uint32_t bpp = gxm::bits_per_pixel(bf);
+    const auto [bw, bh] = gxm::get_block_size(bf);
+    const uint32_t block_size = (bw * bh * bpp) / 8;
+    const uint32_t block_shift = std::bit_width(bw * bh) - 1;
+    uint32_t aw = bw, ah = bh;
+    const SceGxmTextureType type = t.texture_type();
+    if (type == SCE_GXM_TEXTURE_LINEAR)
+        aw = std::max(aw, 8U);
+    else if (type == SCE_GXM_TEXTURE_TILED) {
+        aw = std::max(aw, 32U);
+        ah = std::max(ah, 32U);
+    }
+    uint32_t lw = next_power_of_two(gxm::get_width(t)), lh = next_power_of_two(gxm::get_height(t));
+    uint32_t off = 0;
+    for (uint32_t m = 0; m < skip; m++) {
+        off += ((align(lw, aw) * align(lh, ah)) >> block_shift) * block_size;
+        lw = std::max(lw / 2, 1U);
+        lh = std::max(lh / 2, 1U);
+    }
+    if (level_size)
+        *level_size = ((align(lw, aw) * align(lh, ah)) >> block_shift) * block_size;
+    // Vitox 0.2.0.26: data_addr is a virtual level 0 (texdump mip-chain check: level-0-based offset consistent 352x,
+    // offset 0 only 90x; the resident tails from 64x64 down are packed 5488 B apart). Mode 15 = offset 0 (0.2.0.25).
+    return vitox_texdiag_mode == 15 ? 0 : off;
+}
+// Vitox 0.2.0.26: bytes of the whole mip chain from level `skip` on. Change detection hashes all of it: Killzone keeps
+// moving its streamed textures inside the pool, and lower levels caught mid-move stayed garbage because only the first
+// level was hashed.
+uint32_t vitox_chain_size(const SceGxmTexture &t, uint32_t skip) {
+    const SceGxmTextureType type = t.texture_type();
+    if (t.mip_count == 0xF || type == SCE_GXM_TEXTURE_CUBE || type == SCE_GXM_TEXTURE_CUBE_ARBITRARY || type == SCE_GXM_TEXTURE_LINEAR_STRIDED)
+        return 0;
+    const SceGxmTextureBaseFormat bf = gxm::get_base_format(gxm::get_format(t));
+    if (gxm::bits_per_pixel(bf) < 8 && !gxm::is_block_compressed_format(bf))
+        return 0;
+    const uint32_t mips = renderer::texture::get_upload_mip(static_cast<uint16_t>(t.true_mip_count()), static_cast<uint16_t>(gxm::get_width(t)), static_cast<uint16_t>(gxm::get_height(t)));
+    uint32_t total = 0;
+    for (uint32_t m = skip; m < mips; m++) {
+        uint32_t sz = 0;
+        vitox_lod_skip_offset(t, m, &sz);
+        total += sz;
+    }
+    return total;
+}
+static SceGxmTexture vitox_hash_view(const SceGxmTexture &t) {
+    SceGxmTexture v = t;
+    if (const uint32_t s = vitox_lod_skip_levels(t))
+        v.data_addr += vitox_lod_skip_offset(t, s, nullptr) >> 2;
+    return v;
+}
+static void vitox_texdump(const SceGxmTexture &t, uint32_t base_format, uint32_t upload_format, uint32_t w, uint32_t h, uint32_t stride,
+    uint32_t mem_h, uint32_t bpp, const void *raw, uint32_t raw_size, const void *out, uint32_t out_size) {
+    static std::set<uint64_t> seen;
+    static uint64_t written = 0;
+    static FILE *f = nullptr;
+    static std::string opened;
+    if (vitox_texdump_path.empty() || written > (200ull << 20) || seen.size() > 4000)
+        return;
+    if (opened != vitox_texdump_path) {
+        if (f)
+            fclose(f);
+        f = fopen(vitox_texdump_path.c_str(), "wb");
+        opened = vitox_texdump_path;
+        seen.clear();
+        written = 0;
+    }
+    if (!f)
+        return;
+    // 0.2.0.6: re-uploads too (key includes lod_min and a sample of the converted bytes)
+    uint64_t vitox_sample = 1469598103934665603ull;
+    for (uint32_t i = 0; i < out_size && i < 8192; i += 7)
+        vitox_sample = (vitox_sample ^ static_cast<const uint8_t *>(out)[i]) * 1099511628211ull;
+    const uint64_t key = (static_cast<uint64_t>(t.data_addr) << 32) ^ (static_cast<uint64_t>(base_format) << 8) ^ (w << 20) ^ h ^ (static_cast<uint64_t>(t.lod_min1) << 30) ^ vitox_sample;
+    if (!seen.insert(key).second)
+        return;
+    const uint32_t hdr[10] = { 0x44585456u, 1u, base_format, upload_format, w, h, stride, mem_h, bpp, raw_size };
+    fwrite(hdr, 4, 2, f);
+    fwrite(&t, 1, 16, f);
+    fwrite(hdr + 2, 4, 8, f);
+    fwrite(&out_size, 4, 1, f);
+    fwrite(raw, 1, raw_size, f);
+    fwrite(out, 1, out_size, f);
+    fflush(f);
+    written += 60 + raw_size + out_size;
+}
 ]=]
+[=[        info->texture_size = gxm::texture_size_first_mip(gxm_texture);
+]=]
+[=[        info->texture_size = gxm::texture_size_first_mip(gxm_texture);
+        if (vitox_texdiag_mode == 2 && gxm_texture.true_mip_count() > 1)
+            info->texture_size += info->texture_size / 2; // Vitox 0.2.0.2 DIAGNOSTIC: cover the mip chain too (upper bound)
+        if (const uint32_t vitox_s = vitox_lod_skip_levels(gxm_texture)) // Vitox 0.2.0.5: hash the first loaded level
+            vitox_lod_skip_offset(gxm_texture, vitox_s, &info->texture_size);
+        if (const uint32_t vitox_chain = vitox_chain_size(gxm_texture, vitox_lod_skip_levels(gxm_texture))) // 0.2.0.26: + all lower levels
+            info->texture_size = std::max(info->texture_size, vitox_chain);
+]=]
+[=[            upload = previous_hash != info->hash;
+]=]
+[=[            upload = previous_hash != info->hash || vitox_texdiag_mode == 1; // Vitox 0.2.0.2 DIAGNOSTIC mode 1: always re-upload
+]=]
+[=[        if (info->use_hash && info->hashed_generation == hash_generation) {]=]
+[=[        if (info->use_hash && info->hashed_generation == hash_generation && vitox_texdiag_mode != 37 && vitox_texdiag_mode != 1) { // Vitox 0.3.2.9 DIAGNOSTIC: 37/1 re-hash on every bind]=]
 [=[        case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
-            // don't change what openGL is doing]=]
+            if (is_vulkan && support_a2rgb10) {]=]
 [=[        case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
             // Vitox M9A.6 compat: the image is A2B10G10R10, so exchange the bit fields 0-9 and 20-29 of each texel
             if (!is_vulkan || !vitox_a2rgb10_fallback)
@@ -1865,9 +2748,293 @@ extern bool vitox_a2rgb10_fallback; // Vitox M9A.6 compat, defined in m9a6_gxm_t
             pixels = texture_data_decompressed.data();
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
-            // don't change what openGL is doing]=])
+            if (is_vulkan && support_a2rgb10) {]=]
+[=[                info->hash = hash_texture_data(gxm_texture, info->texture_size, mem) ^ 1;
+]=]
+[=[                info->hash = hash_texture_data(vitox_hash_view(gxm_texture), info->texture_size, mem) ^ 1; // Vitox 0.2.0.5
+]=]
+[=[static constexpr TextureGxmDataRepr default_texture_mask = {
+    0x981E0000,
+    0xFFFFFFFF,
+    0xFFFFFFFC,
+    0xF3FFFFFF
+};]=]
+[=[static constexpr TextureGxmDataRepr default_texture_mask = {
+    0x981E0000,
+    0xFFFFFFFF,
+    0xFFFFFFFF, // Vitox 0.2.0.24: keep lod_min0 too
+    0xFFFFFFFF // Vitox 0.2.0.5: keep lod_min in the key, the image starts at that level
+};]=]
+[=[            decompress_compressed_texture(base_format, texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
+            bytes_per_pixel = 4;
+            bpp = 32;
+            upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+]=]
+[=[            {
+                // Vitox 0.2.0.76 (a runner game dropped from 60 to ~30 FPS in bursts): the game keeps rewriting one 1024x1024
+                // PVRTC texture, and every rewrite cost a 45 ms software decode on the render thread. Decoded images of large
+                // PVRTC levels are kept (keyed by a hash of the compressed bytes), so contents that come back are not decoded
+                // again. Up to 16 images / 64 MB, least recently used first out.
+                struct VitoxPvrtEntry {
+                    uint64_t key = 0, used = 0;
+                    std::vector<uint8_t> px;
+                };
+                static std::vector<VitoxPvrtEntry> vitox_pc;
+                static uint64_t vitox_pc_tick = 0, vitox_pc_hits = 0, vitox_pc_misses = 0;
+                const size_t vitox_out = static_cast<size_t>(pixels_per_stride) * memory_height * 4;
+                const bool vitox_big = static_cast<uint64_t>(pixels_per_stride) * memory_height >= 256u * 256u;
+                VitoxPvrtEntry *vitox_hit = nullptr;
+                uint64_t vitox_key = 0;
+                if (vitox_big) {
+                    const size_t vitox_src = std::max<size_t>(static_cast<size_t>(pixels_per_stride) * memory_height * gxm::bits_per_pixel(base_format) / 8, 32);
+                    vitox_key = XXH3_64bits(pixels, vitox_src) ^ (static_cast<uint64_t>(base_format) << 1) ^ (static_cast<uint64_t>(pixels_per_stride) << 40) ^ (static_cast<uint64_t>(memory_height) << 52);
+                    for (VitoxPvrtEntry &e : vitox_pc)
+                        if (e.key == vitox_key && e.px.size() == vitox_out)
+                            vitox_hit = &e;
+                }
+                if (vitox_hit) {
+                    memcpy(texture_data_decompressed.data(), vitox_hit->px.data(), vitox_out);
+                    vitox_hit->used = ++vitox_pc_tick;
+                    ++vitox_pc_hits;
+                } else {
+                    decompress_compressed_texture(base_format, texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
+                    if (vitox_big) {
+                        ++vitox_pc_misses;
+                        size_t vitox_total = vitox_out;
+                        for (const VitoxPvrtEntry &e : vitox_pc)
+                            vitox_total += e.px.size();
+                        while (!vitox_pc.empty() && (vitox_pc.size() >= 16 || vitox_total > (64u << 20))) {
+                            size_t vitox_old = 0;
+                            for (size_t i = 1; i < vitox_pc.size(); i++)
+                                if (vitox_pc[i].used < vitox_pc[vitox_old].used)
+                                    vitox_old = i;
+                            vitox_total -= vitox_pc[vitox_old].px.size();
+                            vitox_pc.erase(vitox_pc.begin() + vitox_old);
+                        }
+                        VitoxPvrtEntry e;
+                        e.key = vitox_key;
+                        e.used = ++vitox_pc_tick;
+                        e.px.assign(texture_data_decompressed.data(), texture_data_decompressed.data() + vitox_out);
+                        vitox_pc.push_back(std::move(e));
+                    }
+                }
+                if (vitox_big && vitox_texdiag_mode == 25 && (vitox_pc_hits + vitox_pc_misses) % 16 == 0)
+                    LOG_INFO("Vitox pvrtcache: hits {} misses {} entries {}", vitox_pc_hits, vitox_pc_misses, vitox_pc.size());
+            }
+            if (vitox_texdiag_mode == 6) // Vitox 0.2.0.8 DIAGNOSTIC: PVRTC textures as flat neutral grey
+                std::fill(reinterpret_cast<uint32_t *>(texture_data_decompressed.data()), reinterpret_cast<uint32_t *>(texture_data_decompressed.data()) + texture_data_decompressed.size() / 4, 0xFF808080u);
+            bytes_per_pixel = 4;
+            bpp = 32;
+            upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+]=]
+[=[        // only hash the first mips, assume no game would modify other mips (and faces) without modifying the first one
+]=]
+[=[        { // Vitox 0.2.0.11 DIAGNOSTIC: texture cache churn (new entries / evictions)
+            static uint64_t vitox_created = 0, vitox_evicted_seen = 0;
+            ++vitox_created;
+            if (texture_lookup.size() >= TextureCacheSize)
+                ++vitox_evicted_seen;
+            if (vitox_created % 500 == 0)
+                LOG_INFO("Vitox texcache: {} entries created, {} while full (cache size {})", vitox_created, vitox_evicted_seen, TextureCacheSize);
+            if (vitox_texdiag_mode == 25 && gxm_texture.data_addr && gxm_texture.mip_count != 0xF && gxm_texture.mip_count > 5 && gxm::get_width(gxm_texture) >= 128) {
+                // Vitox 0.2.0.62 DIAGNOSTIC: identity of a streamed texture = hash of the start of its level 4 (present both in
+                // the 1/16 stub, lod_min 4, and in the full version, lod_min 0), to time the stub -> full switch
+                uint32_t vitox_l4 = 0;
+                const uint32_t vitox_off = vitox_lod_skip_offset(gxm_texture, 4, &vitox_l4);
+                const Ptr<const uint8_t> vitox_p((gxm_texture.data_addr << 2) + vitox_off);
+                LOG_INFO("Vitox texid a{:08X} {}x{} f{:X} m{} l{} k{:016X}", gxm_texture.data_addr << 2, gxm::get_width(gxm_texture), gxm::get_height(gxm_texture),
+                    static_cast<uint32_t>(gxm::get_base_format(gxm::get_format(gxm_texture))), static_cast<uint32_t>(gxm_texture.mip_count),
+                    vitox_lod_min_levels(gxm_texture), hash_data(vitox_p.get(mem), std::min<uint32_t>(vitox_l4, 256)));
+            }
+            if (vitox_texdiag_mode == 25 && gxm_texture.data_addr && gxm_texture.mip_count != 0xF && gxm_texture.mip_count > 5 && (gxm_texture.lod_min0 | gxm_texture.lod_min1)
+                && gxm::get_width(gxm_texture) == gxm::get_height(gxm_texture) && gxm::get_width(gxm_texture) >= 128 && (static_cast<uint32_t>(gxm_texture.texture_type()) >> 29) == 0) {
+                // Vitox 0.2.0.63 DIAGNOSTIC: which mip levels of a streamed (lod_min != 0) swizzled DXT texture really hold its
+                // data? For each level pair (i, i+1): mean difference between the average endpoint colour of a level i+1 block
+                // and of its four level i blocks (Morton order: blocks 4j..4j+3). Small = both levels belong to this texture.
+                static uint32_t vitox_n = 0;
+                const uint32_t vitox_bf = static_cast<uint32_t>(gxm::get_base_format(gxm::get_format(gxm_texture)));
+                const uint32_t vitox_bs = vitox_bf == 0x85000000 ? 8 : (vitox_bf == 0x86000000 || vitox_bf == 0x87000000) ? 16 : 0;
+                if (vitox_bs && vitox_n++ < 400) {
+                    const auto vitox_col = [&](const uint8_t *b, int *rgb) {
+                        const uint8_t *c = b + (vitox_bs - 8);
+                        const uint32_t c0 = c[0] | (c[1] << 8), c1 = c[2] | (c[3] << 8);
+                        rgb[0] = (((c0 >> 11) & 31) + ((c1 >> 11) & 31)) * 4;
+                        rgb[1] = (((c0 >> 5) & 63) + ((c1 >> 5) & 63)) * 2;
+                        rgb[2] = ((c0 & 31) + (c1 & 31)) * 4;
+                    };
+                    std::string vitox_r;
+                    const uint32_t vitox_w = gxm::get_width(gxm_texture);
+                    for (uint32_t vitox_i = 0; (vitox_w >> (vitox_i + 1)) >= 8 && vitox_i < 7; vitox_i++) {
+                        uint32_t vitox_sa = 0, vitox_sb = 0;
+                        const uint32_t vitox_oa = vitox_lod_skip_offset(gxm_texture, vitox_i, &vitox_sa), vitox_ob = vitox_lod_skip_offset(gxm_texture, vitox_i + 1, &vitox_sb);
+                        if (!is_valid_addr_range(mem, (gxm_texture.data_addr << 2) + vitox_oa, (gxm_texture.data_addr << 2) + vitox_ob + vitox_sb)) {
+                            vitox_r += fmt::format(" {}:unmapped", vitox_i);
+                            continue;
+                        }
+                        const uint8_t *vitox_a = Ptr<const uint8_t>((gxm_texture.data_addr << 2) + vitox_oa).get(mem);
+                        const uint8_t *vitox_b = Ptr<const uint8_t>((gxm_texture.data_addr << 2) + vitox_ob).get(mem);
+                        const uint32_t vitox_blocks = vitox_sb / vitox_bs;
+                        uint64_t vitox_d = 0;
+                        for (uint32_t vitox_j = 0; vitox_j < vitox_blocks; vitox_j++) {
+                            int vitox_p[3] = { 0, 0, 0 }, vitox_c[3], vitox_q[3];
+                            for (uint32_t vitox_k = 0; vitox_k < 4; vitox_k++) {
+                                vitox_col(vitox_a + (vitox_j * 4 + vitox_k) * vitox_bs, vitox_c);
+                                for (int vitox_x = 0; vitox_x < 3; vitox_x++)
+                                    vitox_p[vitox_x] += vitox_c[vitox_x];
+                            }
+                            vitox_col(vitox_b + vitox_j * vitox_bs, vitox_q);
+                            for (int vitox_x = 0; vitox_x < 3; vitox_x++)
+                                vitox_d += std::abs(vitox_p[vitox_x] / 4 - vitox_q[vitox_x]);
+                        }
+                        vitox_r += fmt::format(" {}:{}", vitox_i, vitox_blocks ? vitox_d / (vitox_blocks * 3) : 0);
+                    }
+                    LOG_INFO("Vitox texlev a{:08X} {}x{} f{:X} m{} lod0={} lod1={} |{}", gxm_texture.data_addr << 2, vitox_w, vitox_w, vitox_bf, static_cast<uint32_t>(gxm_texture.mip_count),
+                        static_cast<uint32_t>(gxm_texture.lod_min0), static_cast<uint32_t>(gxm_texture.lod_min1), vitox_r);
+                }
+            }
+            if (vitox_created % 50 == 0 && vitox_created <= 20000) // 0.2.0.21: what is being created
+                LOG_INFO("Vitox texnew #{}: addr 0x{:08X} fmt 0x{:X} type {} {}x{} mipf {} lodmin {} gamma {} swz {}", vitox_created, gxm_texture.data_addr << 2,
+                    static_cast<uint32_t>(gxm::get_base_format(gxm::get_format(gxm_texture))), static_cast<uint32_t>(gxm_texture.texture_type()) >> 29,
+                    gxm::get_width(gxm_texture), gxm::get_height(gxm_texture), static_cast<uint32_t>(gxm_texture.mip_count),
+                    vitox_lod_min_levels(gxm_texture), static_cast<uint32_t>(gxm_texture.gamma_mode), static_cast<uint32_t>(gxm_texture.swizzle_format));
+        }
+        // only hash the first mips, assume no game would modify other mips (and faces) without modifying the first one
+]=]
+[=[    if (gxm_texture.data_addr == 0) {
+        upload = false;
+    }
+]=]
+[=[    if (gxm_texture.data_addr == 0 && !configure) { // Vitox 0.2.0.15: a NEW image is always written (zeros when there is no data)
+        upload = false;
+    }
+]=]
+[=[    if (!texture_data) {
+        return;
+    }
+]=]
+[=[    // Vitox 0.2.0.15 (Killzone Mercenary random wrong textures): a texture without data (address 0) used to leave its new
+    // image unwritten, so the GPU sampled leftover memory (other textures' old data, different every run). Upload zeros.
+    static std::vector<uint8_t> vitox_zero_data;
+    if (!texture_data) {
+        const bool vitox_cube = gxm_texture.texture_type() == SCE_GXM_TEXTURE_CUBE || gxm_texture.texture_type() == SCE_GXM_TEXTURE_CUBE_ARBITRARY;
+        const size_t vitox_need = static_cast<size_t>(gxm::texture_size_first_mip(gxm_texture)) * 2 * (vitox_cube ? 6 : 1) + 65536;
+        if (vitox_zero_data.size() < vitox_need)
+            vitox_zero_data.assign(vitox_need, 0);
+        texture_data = vitox_zero_data.data();
+        static uint32_t vitox_zero_logs = 0;
+        if (vitox_zero_logs++ < 20)
+            LOG_INFO("Vitox texcache: texture without data uploaded as zeros (format {}, {} x {})", fmt::underlying(base_format), width, height);
+    }
+]=]
+[=[    const uint32_t org_layout_width = layout_width;
+]=]
+[=[    // Vitox 0.2.0.5: start at the first level the game loaded (see vitox_lod_skip_levels)
+    vitox_cur_streamed = vitox_lod_skip_levels(gxm_texture) > 0;
+    vitox_cur_basefmt = static_cast<uint32_t>(gxm::get_base_format(gxm::get_format(gxm_texture)));
+    if (const uint32_t vitox_skip = vitox_lod_skip_levels(gxm_texture)) {
+        texture_data += vitox_lod_skip_offset(gxm_texture, vitox_skip, nullptr);
+        width = std::max(width >> vitox_skip, 1U);
+        height = std::max(height >> vitox_skip, 1U);
+        layout_width = std::max(layout_width >> vitox_skip, 1U);
+        layout_height = std::max(layout_height >> vitox_skip, 1U);
+        total_mip -= vitox_skip;
+    }
+    const uint32_t org_layout_width = layout_width;
+]=])
 # ---- M7B.6 DIAGNOSTIC (read-only, VITOX_UWP): scene setup (context.cpp) and the guest draw inputs (vulkan/scene.cpp) ----
 vitox_substitute(vita3k/renderer/src/vulkan/context.cpp m7b6_context.cpp
+[=[        const float initial_mask = context.record.depth_stencil_surface.mask ? 1.0f : 0.0f;]=]
+[=[        const float initial_mask = (context.record.depth_stencil_surface.mask || ::vitox_texdiag_mode == 42) ? 1.0f : 0.0f; // Vitox 0.3.3.3 DIAGNOSTIC: 42 = mask accepts every pixel]=]
+[=[#include <renderer/vulkan/types.h>
+]=]
+[=[#include <renderer/vulkan/types.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.3.3 DIAGNOSTIC (texdiag 42)
+]=]
+[=[        pending_submissions.push_back({ fence, ring_heads() });]=]
+[=[        pending_submissions.push_back({ fence, ring_heads() });
+    if (fence && ::vitox_texdiag_mode == 43) { // Vitox 0.3.3.4 DIAGNOSTIC: 43 = wait for the GPU after every submission (ring data never contended)
+        while (wait_oldest_submission()) {
+        }
+    }]=]
+[=[void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {
+]=]
+[=[#ifdef VITOX_UWP
+} // namespace renderer::vulkan
+#include <vulkan/vulkan_format_traits.hpp> // vk::blockSize
+extern "C" bool vitox_gpu_readback_game; // set per game by the launcher (option 3)
+extern "C" bool vitox_gpu_readback_game = false;
+namespace renderer::vulkan {
+// Vitox 0.3.2.4 (option 3, EXPERIMENTAL, per game: vitox-games.txt gpu_readback=on): without memory mapping (Dozen has no
+// bufferDeviceAddress) rendered pixels never reach guest memory, so a game that reads a render target back on the CPU
+// (feedback buffers, luminance, picking) sees zeros or stale data. Upstream's OpenGL backend reads back every scene; this
+// is the Vulkan equivalent, synchronous (it waits for the scene, so the guest's notification only follows the data):
+// after each submitted scene its colour surface is copied to guest memory, nearest-sampled down from the resolution
+// multiplier (IDs and packed values must not blend). Only formats whose image texels have the guest layout are copied.
+static void vitox_gpu_readback(VKState &state, MemState &mem, SceGxmColorSurface &color) {
+    if (!color.data)
+        return;
+    const SceGxmColorBaseFormat base = gxm::get_base_format(color.colorFormat);
+    const uint32_t bpp = gxm::bits_per_pixel(base) / 8;
+    const uint32_t gw = color.width, gh = color.height;
+    if ((bpp != 4 && bpp != 2 && bpp != 8) || gw == 0 || gh == 0 || gw > 2048 || gh > 2048)
+        return;
+    const SurfaceRetrieveResult res = state.surface_cache.retrieve_color_surface_for_framebuffer(mem, &color);
+    vkutil::Image *img = res.base_image;
+    if (!img || !img->image || img->width < gw || img->height < gh || img->width > 8192 || img->height > 8192)
+        return;
+    if (vk::blockSize(img->format) != bpp) {
+        static int vitox_skip_logs = 0;
+        if (vitox_skip_logs < 8 && ++vitox_skip_logs)
+            LOG_INFO("Vitox gpu readback: surface 0x{:08X} skipped (image texel {} B, guest {} B)", color.data.address(), vk::blockSize(img->format), bpp);
+        return;
+    }
+    const uint32_t mul = std::max<uint32_t>(1, img->width / gw);
+    const uint32_t iw = img->width, ih = img->height;
+    vkutil::Buffer buf(static_cast<vk::DeviceSize>(iw) * ih * bpp);
+    buf.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+    vk::CommandBuffer cmd = vkutil::create_single_time_command(state.device, state.general_command_pool);
+    const vk::BufferImageCopy region{ .bufferOffset = 0, .bufferRowLength = iw, .bufferImageHeight = ih, .imageSubresource = vkutil::color_subresource_layer,
+        .imageOffset = { 0, 0, 0 }, .imageExtent = { iw, ih, 1 } };
+    cmd.copyImageToBuffer(img->image, vk::ImageLayout::eGeneral, buf.buffer, region);
+    {
+        std::lock_guard<std::mutex> vitox_lock(state.queue_mutex); // upstream serialises queue submissions
+        vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd); // waits for the scene
+    }
+    uint8_t *dst = static_cast<uint8_t *>(color.data.get(mem));
+    const uint8_t *src = static_cast<const uint8_t *>(buf.mapped_data);
+    const uint32_t guest_stride = color.strideInPixels * bpp;
+    for (uint32_t y = 0; y < gh; y++) {
+        uint8_t *d = dst + static_cast<size_t>(y) * guest_stride;
+        const uint8_t *srow = src + static_cast<size_t>(std::min(y * mul, ih - 1)) * iw * bpp;
+        if (mul == 1)
+            memcpy(d, srow, static_cast<size_t>(gw) * bpp);
+        else
+            for (uint32_t x = 0; x < gw; x++)
+                memcpy(d + static_cast<size_t>(x) * bpp, srow + static_cast<size_t>(std::min(x * mul, iw - 1)) * bpp, bpp);
+    }
+    static uint64_t vitox_count = 0;
+    if (++vitox_count <= 8 || vitox_count % 3000 == 0)
+        LOG_INFO("Vitox gpu readback #{}: surface 0x{:08X} {}x{} x{} fmt 0x{:X}", vitox_count, color.data.address(), gw, gh, mul, static_cast<uint32_t>(color.colorFormat));
+}
+#endif
+void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {
+]=]
+[=[    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.general_queue.submit(submit_info, fence);
+    }
+    cmdbuffers_to_submit.clear();
+]=]
+[=[    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.general_queue.submit(submit_info, fence);
+    }
+    cmdbuffers_to_submit.clear();
+#ifdef VITOX_UWP
+    if (::vitox_gpu_readback_game && !state.features.enable_memory_mapping) // Vitox 0.3.2.4 option 3 (experimental, per game)
+        vitox_gpu_readback(state, mem, record.color_surface);
+#endif
+]=]
 [=[#include <util/log.h>
 ]=]
 [=[#include <util/log.h>
@@ -1912,186 +3079,308 @@ vitox_substitute(vita3k/renderer/src/vulkan/context.cpp m7b6_context.cpp
             curr_renderpass_info.clearValueCount, curr_clear_values[1].depthStencil.depth, curr_clear_values[1].depthStencil.stencil);
 #endif
 ]=]
-# M9A.10 EXPERIMENT (0.0.24.133): with memory mapping off, Vulkan never writes a rendered surface back to guest memory
-# (upstream's surface sync needs mapping), so CPU readbacks of GPU output see stale memory. After each submitted scene,
-# its colour surface (all formats except U8U8U8U8) is copied back to guest memory (waitIdle; U2U10U10U10 re-swapped).
-[=[void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {]=]
-[=[#ifdef VITOX_UWP
+[=[void VKContext::check_for_macroblock_change(bool is_draw) {
+]=]
+[=[// Vitox 0.2.0.56 MACROTILE REPLAY (idea from Vita3K+ b83577c6 "Draw macrotiles in the same order as a real Vita",
+// nckstwrt). A render target created with MACROTILE_SYNC is rendered by the Vita one macrotile at a time, in column
+// order, and each macrotile is written to memory before the next one starts. Killzone Mercenary packs its whole
+// post-processing chain (depth of field, bloom, light shafts) into one 384x512 atlas scene: each pass draws into one
+// macrotile and samples regions written by earlier macrotiles of the SAME scene, and the draws are not submitted in
+// macrotile order. Rendering in submission order gave passes a cleared (black) or one-frame-old input: blocky depth of
+// field, garbage along the top and left screen edges. The scene's commands are now executed once per macrotile, in the
+// Vita's order, with the scissor clipped to that macrotile; each pass is its own recording, so the copies used to
+// sample the render target are taken again at the start of every macrotile.
 } // namespace renderer::vulkan
-extern bool vitox_a2rgb10_fallback; // Vitox M9A.6 compat, defined (global) in m9a6_gxm_to_vulkan.cpp
+bool vitox_mt_active = false; // a macrotile pass is being recorded
+int32_t vitox_mt_rect[4] = { 0, 0, 0, 0 }; // x0, y0, x1, y1 of that macrotile (render target pixels)
+uint32_t vitox_mt_deferred_mask = 0; // texture units set since the last executed draw (m9a6_vk_texture.cpp)
+bool vitox_mt_pass_drew = false; // the current pass executed at least one draw (vulkan/scene.cpp)
 namespace renderer::vulkan {
-static void vitox_writeback_surface(VKState &state, MemState &mem, SceGxmColorSurface &color) {
-    if (!color.data)
-        return;
-    const SceGxmColorBaseFormat base = gxm::get_base_format(color.colorFormat);
-    if (base == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8)
-        return;
-    const uint32_t bpp = gxm::bits_per_pixel(base) / 8;
-    if (bpp == 0 || bpp > 8)
-        return;
-    const SurfaceRetrieveResult res = state.surface_cache.retrieve_color_surface_for_framebuffer(mem, &color);
-    vkutil::Image *img = res.base_image;
-    if (!img || !img->image || img->width == 0 || img->height == 0 || img->width > 4096 || img->height > 4096)
-        return;
-    const uint32_t w = std::min<uint32_t>(img->width, color.width), h = std::min<uint32_t>(img->height, color.height);
-    const uint32_t guest_stride = color.strideInPixels * bpp;
-    vkutil::Buffer buf(static_cast<vk::DeviceSize>(w) * h * bpp);
-    buf.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
-    vk::CommandBuffer cmd = vkutil::create_single_time_command(state.device, state.general_command_pool);
-    const vk::BufferImageCopy region{ .bufferOffset = 0, .bufferRowLength = w, .bufferImageHeight = h, .imageSubresource = vkutil::color_subresource_layer,
-        .imageOffset = { 0, 0, 0 }, .imageExtent = { w, h, 1 } };
-    cmd.copyImageToBuffer(img->image, vk::ImageLayout::eGeneral, buf.buffer, region);
-    vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd); // waitIdle (after the scene)
-    uint8_t *dst = static_cast<uint8_t *>(color.data.get(mem));
-    const uint8_t *src = static_cast<const uint8_t *>(buf.mapped_data);
-    const bool swap10 = base == SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10 && vitox_a2rgb10_fallback;
-    for (uint32_t y = 0; y < h; y++) {
-        if (swap10) {
-            const uint32_t *s = reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(y) * w * 4);
-            uint32_t *d = reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(y) * guest_stride);
-            for (uint32_t x = 0; x < w; x++) {
-                const uint32_t t = s[x];
-                d[x] = (t & 0xC00FFC00u) | ((t & 0x3FFu) << 20) | ((t >> 20) & 0x3FFu);
-            }
-        } else {
-            memcpy(dst + static_cast<size_t>(y) * guest_stride, src + static_cast<size_t>(y) * w * bpp, static_cast<size_t>(w) * bpp);
-        }
+namespace {
+struct VitoxMtSaved {
+    GxmRecordState record;
+    shader::Hints hints;
+    vk::Viewport viewport;
+    vk::Rect2D scissor;
+    shader::RenderVertUniformBlockExtended vert_ublock;
+    shader::RenderFragUniformBlockExtended frag_ublock;
+    vk::DescriptorImageInfo vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS];
+    vk::DescriptorImageInfo fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS];
+    uint32_t grid_x = 0, grid_y = 0;
+};
+VitoxMtSaved *vitox_mt_saved = nullptr;
+} // namespace
+
+// returns the number of macrotile passes for the scene that set_context just started (0 = render it the usual way)
+uint32_t vitox_macrotile_begin(renderer::Context *ctx) {
+    VKContext &context = *static_cast<VKContext *>(ctx);
+    const VKRenderTarget *rt = context.render_target;
+    if (!rt || !rt->has_macroblock_sync || !rt->macroblock_width || !rt->macroblock_height || rt->multisample_mode != SCE_GXM_MULTISAMPLE_NONE
+        || !context.record.color_surface.data || context.current_query_idx != -1 || context.is_in_query || !context.is_recording)
+        return 0;
+    const uint32_t grid_x = (rt->width + rt->macroblock_width - 1u) / rt->macroblock_width;
+    const uint32_t grid_y = (rt->height + rt->macroblock_height - 1u) / rt->macroblock_height;
+    if (grid_x * grid_y < 2 || grid_x > 4 || grid_y > 4)
+        return 0;
+    if (!vitox_mt_saved)
+        vitox_mt_saved = new VitoxMtSaved;
+    VitoxMtSaved &s = *vitox_mt_saved;
+    s.record = context.record;
+    s.hints = context.shader_hints;
+    s.viewport = context.viewport;
+    s.scissor = context.scissor;
+    s.vert_ublock = context.curr_vert_ublock;
+    s.frag_ublock = context.curr_frag_ublock;
+    std::copy(std::begin(context.vertex_textures), std::end(context.vertex_textures), std::begin(s.vertex_textures));
+    std::copy(std::begin(context.fragment_textures), std::end(context.fragment_textures), std::begin(s.fragment_textures));
+    s.grid_x = grid_x;
+    s.grid_y = grid_y;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG_INFO("Vitox macrotile replay: render target {}x{} macrotile {}x{} -> {} x {} passes per scene", rt->width, rt->height, rt->macroblock_width,
+            rt->macroblock_height, grid_x, grid_y);
     }
-    static std::map<uint32_t, bool> logged;
-    if (logged.size() < 64 && logged.emplace(color.data.address(), true).second) {
-        fprintf(stderr, "[vitox-wb] surface 0x%08x fmt 0x%08x %ux%u bpp %u stride %u (image %ux%u vk %d)\n", color.data.address(),
-            static_cast<uint32_t>(base), w, h, bpp, guest_stride, img->width, img->height, static_cast<int>(img->format));
-        fflush(stderr);
+    return grid_x * grid_y;
+}
+
+void vitox_macrotile_pass(renderer::Context *ctx, uint32_t pass) {
+    VKContext &context = *static_cast<VKContext *>(ctx);
+    const VitoxMtSaved &s = *vitox_mt_saved;
+    const VKRenderTarget *rt = context.render_target;
+    const uint32_t px = pass / s.grid_y, py = pass % s.grid_y; // column order
+    ::vitox_mt_rect[0] = static_cast<int32_t>(px * rt->macroblock_width);
+    ::vitox_mt_rect[1] = static_cast<int32_t>(py * rt->macroblock_height);
+    ::vitox_mt_rect[2] = ::vitox_mt_rect[0] + rt->macroblock_width;
+    ::vitox_mt_rect[3] = ::vitox_mt_rect[1] + rt->macroblock_height;
+    ::vitox_mt_active = true;
+    ::vitox_mt_deferred_mask = 0;
+    // start_render_pass limits the render area (and so the depth-stencil clear) to this macrotile
+    context.last_macroblock_x = static_cast<uint16_t>(px);
+    context.last_macroblock_y = static_cast<uint16_t>(py);
+    context.ignore_macroblock = false;
+    const bool prev_drew = ::vitox_mt_pass_drew;
+    ::vitox_mt_pass_drew = false;
+    if (pass == 0)
+        return; // state and recording are those set_context just made
+    // every pass starts from the state the scene started with
+    context.record = s.record;
+    context.shader_hints = s.hints;
+    context.viewport = s.viewport;
+    context.scissor = s.scissor;
+    context.curr_vert_ublock = s.vert_ublock;
+    context.curr_vert_ublock.changed = true;
+    context.curr_frag_ublock = s.frag_ublock;
+    context.curr_frag_ublock.changed = true;
+    std::copy(std::begin(s.vertex_textures), std::end(s.vertex_textures), std::begin(context.vertex_textures));
+    std::copy(std::begin(s.fragment_textures), std::end(s.fragment_textures), std::begin(context.fragment_textures));
+    context.vertex_uniform_storage_allocated = false;
+    context.fragment_uniform_storage_allocated = false;
+    context.last_vert_texture_count = ~0;
+    context.last_frag_texture_count = ~0;
+    context.refresh_pipeline = true;
+    // a new recording: its pre-render commands (the copies used to sample this render target) run after the previous
+    // macrotile's draws. start_recording sets the dynamic state from the restored context.
+    if (prev_drew) {
+        SceGxmNotification empty_notification{};
+        context.stop_recording(empty_notification, empty_notification, false);
+        context.start_recording();
+        context.scene_timestamp++;
+    } else {
+        // the previous macrotile was empty: same recording, only the dynamic state goes back to the scene start
+        context.render_cmd.setViewport(0, context.viewport);
+        context.render_cmd.setScissor(0, context.scissor);
+        sync_depth_bias(context);
+        sync_point_line_width(context, true);
+        sync_stencil_func(context, false);
+        if (context.record.two_sided == SCE_GXM_TWO_SIDED_ENABLED)
+            sync_stencil_func(context, true);
     }
 }
-#endif
-void VKContext::stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit) {]=]
-[=[    state.general_queue.submit(submit_info, fence);
-    cmdbuffers_to_submit.clear();
-    state.frame().rendered_fences.push_back(fence);
+
+void vitox_macrotile_end(renderer::Context *ctx) {
+    (void)ctx;
+    ::vitox_mt_active = false;
+    ::vitox_mt_deferred_mask = 0;
+}
+
+void VKContext::check_for_macroblock_change(bool is_draw) {
+    if (::vitox_mt_active)
+        return; // Vitox 0.2.0.56: the scene is replayed per macrotile, no restart per draw
+    if (is_draw && ::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0) // Vitox 0.2.0.53 DIAGNOSTIC window
+        LOG_INFO("Vitox scenediag: DRAW scene {} scissor {},{} {}x{} viewport {:.0f},{:.0f} {:.0f}x{:.0f} | last mb {},{}", scene_timestamp, scissor.offset.x, scissor.offset.y,
+            scissor.extent.width, scissor.extent.height, viewport.x, viewport.y, viewport.width, viewport.height, last_macroblock_x, last_macroblock_y);
 ]=]
-[=[    state.general_queue.submit(submit_info, fence);
-    cmdbuffers_to_submit.clear();
-    state.frame().rendered_fences.push_back(fence);
+[=[    state.frame_timestamp++;
+    state.current_frame_idx = state.frame_timestamp % MAX_FRAMES_RENDERING;
+]=]
+[=[    state.frame_timestamp++;
+    state.current_frame_idx = state.frame_timestamp % MAX_FRAMES_RENDERING;
+    if (::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0) { // Vitox 0.2.0.53 DIAGNOSTIC window
+        if (::vitox_scene_diag_frames.fetch_sub(1, std::memory_order_relaxed) == 2 && !::vitox_surfdump_path.empty())
+            state.surface_cache.vitox_dump_surfaces(::vitox_surfdump_path.c_str());
+        LOG_INFO("Vitox scenediag: FRAME {}", state.frame_timestamp);
+    }
+]=]
+[=[#include <util/log.h>
 #ifdef VITOX_UWP
-    if (false && !state.features.enable_memory_mapping) // 0.0.24.133 write-back: light values unchanged (disproven); off since 0.0.24.134
-        vitox_writeback_surface(state, mem, record.color_surface); // Vitox M9A.10 experiment
+]=]
+[=[#include <util/log.h>
+#include <atomic>
+extern std::atomic<int> vitox_scene_diag_frames; // Vitox 0.2.0.53 DIAGNOSTIC (m6c_transfer.cpp)
+#include <string>
+extern std::string vitox_surfdump_path; // Vitox 0.2.0.55 DIAGNOSTIC (m6c_transfer.cpp)
+extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC (texdiag 34)
+#ifdef VITOX_UWP
+]=]
+[=[    if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock) {]=]
+[=[    if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock && ::vitox_texdiag_mode != 34) { // Vitox 0.3.2.9 DIAGNOSTIC]=])
+vitox_substitute(vita3k/renderer/src/vulkan/scene.cpp m7b6_vk_scene.cpp # upstream-sync (late 2026): rewritten - macrotile replay, fan expansion (upstream's, enabled for Dozen), M9A.8 realign, descriptor fix; perf/diagnostic patches dropped; vertex range copy is upstream's (min_index)
+[=[static void framebuffer_fetch_barrier(VKContext &context) {
+    const vk::MemoryBarrier barrier{]=]
+[=[static void framebuffer_fetch_barrier(VKContext &context) {
+    if (::vitox_texdiag_mode != 50 && context.current_color_base_image) { // Vitox 0.3.3.12 (Uncharted sky holes/white blotches): Dozen needs an IMAGE barrier on the colour attachment before a
+        // programmable-blending draw reads it (as before upstream ea14eb2a); the global memory barrier left the lighting pass reading stale colour. texdiag 50 = upstream barrier
+        const vk::ImageMemoryBarrier image_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eInputAttachmentRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = context.current_color_base_image->image,
+            .subresourceRange = vkutil::color_subresource_range
+        };
+        context.render_cmd.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eFragmentShader,
+            vk::DependencyFlagBits::eByRegion, {}, {}, image_barrier);
+        return;
+    }
+    const vk::MemoryBarrier barrier{]=]
+[=[    if (uses_framebuffer_fetch && (masked_fetch || (context.state.features.direct_fragcolor && !context.record.skip_color_output)))]=]
+[=[    if ((uses_framebuffer_fetch && (masked_fetch || (context.state.features.direct_fragcolor && !context.record.skip_color_output)))
+        || (::vitox_texdiag_mode != 50 && context.state.features.direct_fragcolor && fragment_program_gxp.is_frag_color_used())) // Vitox 0.3.3.12: and on every colour-reading draw, as before]=]
+[=[    const bool maskupdate = gxm_fragment_program.is_maskupdate;
+]=]
+[=[    const bool maskupdate = gxm_fragment_program.is_maskupdate;
+    if (maskupdate && ::vitox_texdiag_mode == 42) { // Vitox 0.3.3.3 DIAGNOSTIC: 42 = mask-update draws dropped (mask stays all-accept)
+        for (auto &stream : context.record.vertex_streams) {
+            stream.data = nullptr;
+            stream.size = 0;
+        }
+        context.vertex_uniform_storage_allocated = false;
+        context.fragment_uniform_storage_allocated = false;
+        return;
+    }
+]=]
+[=[#ifdef __APPLE__
+#include <renderer/vulkan/triangle_fan.h>
 #endif
-]=])
-vitox_substitute(vita3k/renderer/src/vulkan/scene.cpp m7b6_vk_scene.cpp
+]=]
+[=[#if defined(__APPLE__) || defined(VITOX_UWP) // Vitox 0.3.0.6: fans expanded on Dozen too
+#include <renderer/vulkan/triangle_fan.h>
+#endif
+]=]
 [=[#include <util/log.h>
 ]=]
 [=[#include <util/log.h>
 #ifdef VITOX_UWP
-#include <vitox_m7b6_diag.h> // Vitox M7B.6 diagnostic (logging only)
+#include <vitox_vertex_realign.h> // Vitox M9A.8: 4-byte aligned vertex streams
+#include <unordered_map>
 #endif
 ]=]
-[=[    const uint32_t data_size_upload = std::min<uint32_t>(size, program->uniform_buffer_sizes.at(block_num) * 4);
+[=[namespace renderer::vulkan {
+
+void set_uniform_buffer(]=]
+[=[extern bool vitox_mt_active; // Vitox 0.2.0.56 macrotile replay (m7b6_context.cpp)
+extern int32_t vitox_mt_rect[4];
+extern bool vitox_mt_pass_drew;
+namespace renderer::vulkan {
+void vitox_mt_flush_textures(VKContext &context, MemState &mem, const Config &config, uint32_t vertex_count, uint32_t fragment_count); // m9a6_vk_texture.cpp
+
+void set_uniform_buffer(]=]
+[=[    void *indices_ptr = indices.get(mem);
+
+    context.check_for_macroblock_change(true);
 ]=]
-[=[    const uint32_t data_size_upload = std::min<uint32_t>(size, program->uniform_buffer_sizes.at(block_num) * 4);
-#ifdef VITOX_UWP
-    if (vitox_m7b6_sampled()) {
-        // Vitox M7B.6 DIAGNOSTIC: uniform data as uploaded (read-only)
-        const float *f = reinterpret_cast<const float *>(data.get(mem));
-        std::string vals;
-        for (uint32_t i = 0; f && i < std::min<uint32_t>(data_size_upload / 4, 16); i++)
-            vals += fmt::format("{}{}", i ? " " : "", f[i]);
-        LOG_INFO("Vitox [M7B.6] scene {} uniform: {} block {} guest 0x{:08X} size {} upload {} bytes at offset {} | floats [{}]", vitox_m7b6_scene(),
-            vertex_shader ? "vertex" : "fragment", block_num, data.address(), size, data_size_upload, offset * 4, vals);
-    }
-#endif
-]=]
-[=[    // can happen with asynchronous pipeline compilation
-    if (context.current_pipeline == nullptr)
-        return;
-]=]
-[=[    // can happen with asynchronous pipeline compilation
-#ifdef VITOX_UWP
-    {
-        static uint64_t vitox_skipped = 0; // Vitox M7B.6 DIAGNOSTIC: draws dropped because no pipeline is ready yet
-        static bool vitox_first_drawn = false; // M7B.7: the scene of the first draw that reaches vkCmdDrawIndexed
-        if (context.current_pipeline == nullptr)
-            LOG_INFO("Vitox [M7B.6] scene {} draw SKIPPED: no pipeline yet (asynchronous compilation, count {} <= 6 whole-quad exemption {}) - skipped total {}",
-                vitox_m7b6_scene(), count, instance_count == 1 && count <= 6, ++vitox_skipped);
-        else if (!vitox_first_drawn) {
-            vitox_first_drawn = true;
-            LOG_INFO("Vitox [M7B.7] first drawn scene {}: pipeline {} ready (async compile done), draws skipped before it {}", vitox_m7b6_scene(),
-                static_cast<void *>(static_cast<VkPipeline>(context.current_pipeline)), vitox_skipped);
+[=[    vk::Rect2D vitox_mt_scissor{};
+    if (::vitox_mt_active) { // Vitox 0.2.0.56 macrotile replay (m7b6_context.cpp): only the part inside the current macrotile
+        const int32_t x0 = std::max<int32_t>(context.scissor.offset.x, ::vitox_mt_rect[0]);
+        const int32_t y0 = std::max<int32_t>(context.scissor.offset.y, ::vitox_mt_rect[1]);
+        const int32_t x1 = std::min<int32_t>(context.scissor.offset.x + static_cast<int32_t>(context.scissor.extent.width), ::vitox_mt_rect[2]);
+        const int32_t y1 = std::min<int32_t>(context.scissor.offset.y + static_cast<int32_t>(context.scissor.extent.height), ::vitox_mt_rect[3]);
+        if (x1 <= x0 || y1 <= y0) {
+            // nothing of this draw is in the macrotile; the next draw allocates its own uniform storage, as after a draw
+            context.vertex_uniform_storage_allocated = false;
+            context.fragment_uniform_storage_allocated = false;
+            return;
         }
+        vitox_mt_scissor = vk::Rect2D{ { x0, y0 }, { static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0) } };
+        ::vitox_mt_pass_drew = true;
+        // textures set for this draw, or for skipped draws on units this draw's programs read
+        vitox_mt_flush_textures(context, mem, config, context.record.vertex_program.get(mem)->renderer_data->texture_count,
+            context.record.fragment_program.get(mem)->renderer_data->texture_count);
     }
-#endif
-    if (context.current_pipeline == nullptr)
-        return;
+    void *indices_ptr = indices.get(mem);
+
+    context.check_for_macroblock_change(true);
 ]=]
-[=[    vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
+[=[context.state.features.use_mask_bit || context.ignore_macroblock)) {]=]
+[=[context.state.features.use_mask_bit || context.ignore_macroblock || ::vitox_mt_active) && ::vitox_texdiag_mode != 34) { // Vitox 0.2.0.56: + macrotile replay; 0.3.2.9 DIAGNOSTIC texdiag 34]=]
+[=[            if (instance_count == 1 && !index_used) {]=]
+[=[            if (instance_count == 1 && !index_used && ::vitox_texdiag_mode != 23) { // Vitox 0.3.2.9 DIAGNOSTIC: 23 = no vertex-range rebasing]=]
+[=[    Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config, int32_t base_vertex) {
 ]=]
-[=[    vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
-#ifdef VITOX_UWP
-    if (vitox_m7b6_take_first_draw()) {
-        // Vitox M7B.6 DIAGNOSTIC: everything the first draw of a sampled scene consumes (read-only; streams are not yet bound)
-        const GxmRecordState &rec = context.record;
-        const SceGxmVertexProgram &vp = *rec.vertex_program.get(mem);
-        LOG_INFO("Vitox [M7B.6] scene {} first draw: pipeline {} primitive {} index format {} count {} instances {} indices guest 0x{:08X} | "
-                 "viewport x {} y {} w {} h {} minDepth {} maxDepth {} | scissor {},{} {}x{} | region clip mode {} min {},{} max {},{} | "
-                 "vert ublock viewport_flip [{} {} {} {}] viewport_flag {} z_offset {} z_scale {} screen {}x{} (viewport_flat {}) | "
-                 "stencil front ref {} cmp 0x{:X} wr 0x{:X} | depth bias unit {} slope {} | line width {} | cull {} | mapping {}",
-            vitox_m7b6_scene(), static_cast<void *>(static_cast<VkPipeline>(context.current_pipeline)), static_cast<int>(type), static_cast<int>(format), count,
-            instance_count, indices.address(), context.viewport.x, context.viewport.y, context.viewport.width, context.viewport.height, context.viewport.minDepth,
-            context.viewport.maxDepth, context.scissor.offset.x, context.scissor.offset.y, context.scissor.extent.width, context.scissor.extent.height,
-            static_cast<int>(rec.region_clip_mode), rec.region_clip_min.x, rec.region_clip_min.y, rec.region_clip_max.x, rec.region_clip_max.y,
-            vert_ublock.viewport_flip[0], vert_ublock.viewport_flip[1], vert_ublock.viewport_flip[2], vert_ublock.viewport_flip[3], vert_ublock.viewport_flag,
-            vert_ublock.z_offset, vert_ublock.z_scale, vert_ublock.screen_width, vert_ublock.screen_height, rec.viewport_flat,
-            rec.front_stencil_state_values.ref, rec.front_stencil_state_values.compare_mask, rec.front_stencil_state_values.write_mask, rec.depth_bias_unit,
-            rec.depth_bias_slope, rec.line_width, static_cast<int>(rec.cull_mode), static_cast<int>(context.state.mapping_method));
-        std::string idx;
-        uint32_t max_idx = 0;
-        for (size_t i = 0; indices_ptr && i < std::min<size_t>(count, 32); i++) {
-            const uint32_t v = (format == SCE_GXM_INDEX_FORMAT_U16) ? static_cast<const uint16_t *>(indices_ptr)[i] : static_cast<const uint32_t *>(indices_ptr)[i];
-            max_idx = std::max(max_idx, v);
-            idx += fmt::format("{}{}", i ? " " : "", v);
-        }
-        LOG_INFO("Vitox [M7B.6] scene {} indices [{}] max {}", vitox_m7b6_scene(), idx, max_idx);
-        for (const SceGxmVertexAttribute &a : vp.attributes)
-            LOG_INFO("Vitox [M7B.6] scene {} attribute: stream {} offset {} format {} components {} regIndex {} (used by the shader {})", vitox_m7b6_scene(),
-                a.streamIndex, a.offset, static_cast<int>(a.format), static_cast<int>(a.componentCount), a.regIndex,
-                vp.renderer_data->attribute_infos.contains(a.regIndex));
-        for (size_t s = 0; s < vp.streams.size() && s < 2; s++) {
-            const uint32_t stride = vp.streams[s].stride;
-            const uint8_t *base = rec.vertex_streams[s].data ? rec.vertex_streams[s].data.get(mem) : nullptr;
-            LOG_INFO("Vitox [M7B.6] scene {} stream {}: guest 0x{:08X} size {} stride {} indexSource {}", vitox_m7b6_scene(), s,
-                rec.vertex_streams[s].data.address(), rec.vertex_streams[s].size, stride, vp.streams[s].indexSource);
-            if (!base || stride == 0 || stride % 4 != 0)
-                continue;
-            for (uint32_t v = 0; v <= max_idx && v < 16; v++) {
-                const float *f = reinterpret_cast<const float *>(base + v * stride);
-                std::string vals;
-                for (uint32_t k = 0; k < std::min<uint32_t>(stride / 4, 8); k++)
-                    vals += fmt::format("{}{}", k ? " " : "", f[k]);
-                LOG_INFO("Vitox [M7B.6] scene {} stream {} vertex {}: [{}]", vitox_m7b6_scene(), s, v, vals);
-            }
-        }
+[=[    Ptr<void> indices, size_t count, uint32_t instance_count, MemState &mem, const Config &config, int32_t base_vertex) {
+    if (base_vertex != 0) { // Vitox 0.3.3.1 DIAGNOSTIC: upstream 2c38e34a reads a vitaGL base vertex from the low 24 bits of indexType
+        static uint32_t vitox_bv_logged = 0;
+        if (vitox_bv_logged < 8 && ++vitox_bv_logged)
+            LOG_INFO("Vitox base vertex: draw with base_vertex {} (type {} count {}){}", base_vertex, fmt::underlying(type), count, ::vitox_texdiag_mode == 17 ? " -> forced to 0 (texdiag 17)" : "");
+        if (::vitox_texdiag_mode == 17)
+            base_vertex = 0;
     }
-#endif
 ]=]
-[=[#include <vitox_m7b6_diag.h> // Vitox M7B.6 diagnostic (logging only)]=]
-[=[#include <vitox_m7b6_diag.h> // Vitox M7B.6 diagnostic (logging only)
-#include <vitox_vertex_realign.h> // Vitox M9A.8: 4-byte aligned vertex streams]=]
-# M9A.8 (0.0.24.94, Persona 4 DAN character models): the Xbox driver rejects unaligned vertex input offsets, so a stream
-# with an unaligned attribute offset or stride is repacked on its per-draw copy (memory mapping is off); see vitox_vertex_realign.h
+[=[    if (ordered_fetch) {
+        if (ordered_indices) {]=]
+[=[    if (::vitox_mt_active)
+        context.render_cmd.setScissor(0, vitox_mt_scissor); // Vitox 0.2.0.56 macrotile replay
+    if (ordered_fetch) {
+        if (ordered_indices) {]=]
+[=[#ifdef __APPLE__
+    // Metal has no native triangle-fan support.]=]
+[=[#if defined(__APPLE__) || defined(VITOX_UWP) // Vitox 0.3.0.6 (MGS3 menus): Dozen also rewrites every fan on the GPU (D3D12 has no fans)
+    // Metal has no native triangle-fan support.]=]
+[=[#ifdef __APPLE__
+        // Expand a triangle fan into a triangle list and stream that instead]=]
+[=[#if defined(__APPLE__) || defined(VITOX_UWP) // Vitox 0.3.0.6
+        // Expand a triangle fan into a triangle list and stream that instead]=]
 [=[#endif
-                context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, stream_size, stream);
-                context.vertex_stream_offsets[i] = context.vertex_stream_ring_buffer.data_offset;
-]=]
+                if (stream_size > context.vertex_stream_ring_buffer.max_request()) {]=]
 [=[#endif
 #ifdef VITOX_UWP
                 // Vitox M9A.8: repack a stream with an unaligned attribute offset/stride (vitox_vertex_realign.h); the
                 // pipeline's vertex input (get_vertex_input_state) uses the same layout
                 uint8_t *vitox_repacked = nullptr;
                 {
-                    static thread_local std::vector<uint16_t> vitox_new_offsets;
-                    vitox_new_offsets.assign(vertex_program.attributes.size(), 0);
-                    const VitoxStreamLayout vitox_layout = vitox_realign_stream(vertex_program, i,
-                        [&](const SceGxmVertexAttribute &a) { return vkvert->attribute_infos.contains(a.regIndex); }, vitox_new_offsets.data());
+                    // 0.2.0.49 PERF: the layout depends only on the vertex program and stream, so it is computed once per
+                    // (program renderer data, stream) instead of every draw (it allocated a vector per stream per draw)
+                    struct VitoxLayoutEntry {
+                        const void *program;
+                        size_t attrs;
+                        VitoxStreamLayout layout;
+                    };
+                    static thread_local std::unordered_map<uint64_t, VitoxLayoutEntry> vitox_layouts;
+                    const uint64_t vitox_key = (reinterpret_cast<uint64_t>(vkvert) << 4) ^ static_cast<uint64_t>(i);
+                    auto vitox_it = vitox_layouts.find(vitox_key);
+                    if (vitox_it == vitox_layouts.end() || vitox_it->second.program != vkvert || vitox_it->second.attrs != vertex_program.attributes.size()) {
+                        static thread_local std::vector<uint16_t> vitox_new_offsets;
+                        vitox_new_offsets.assign(vertex_program.attributes.size(), 0);
+                        const VitoxStreamLayout vitox_l = vitox_realign_stream(vertex_program, i,
+                            [&](const SceGxmVertexAttribute &a) { return vkvert->attribute_infos.contains(a.regIndex); }, vitox_new_offsets.data());
+                        if (vitox_layouts.size() > 8192)
+                            vitox_layouts.clear();
+                        vitox_it = vitox_layouts.insert_or_assign(vitox_key, VitoxLayoutEntry{ vkvert, vertex_program.attributes.size(), vitox_l }).first;
+                    }
+                    const VitoxStreamLayout &vitox_layout = vitox_it->second.layout;
                     if (vitox_layout.repack) {
                         uint32_t vitox_size = 0;
                         vitox_repacked = vitox_repack_stream(stream, stream_size, vertex_program.streams[i].stride, vitox_layout, vitox_size);
@@ -2100,76 +3389,35 @@ vitox_substitute(vita3k/renderer/src/vulkan/scene.cpp m7b6_vk_scene.cpp
                     }
                 }
 #endif
-                context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, stream_size, stream);
-                context.vertex_stream_offsets[i] = context.vertex_stream_ring_buffer.data_offset;
-#ifdef VITOX_UWP
-                delete[] vitox_repacked;
-#endif
+                if (stream_size > context.vertex_stream_ring_buffer.max_request()) {]=]
+[=[#include <spdlog/fmt/bin_to_hex.h>
 ]=]
-# M9A.10 FIX (0.0.24.115): with memory mapping off every draw copied each vertex stream from vertex 0 up to its max index.
-# Gravity Rush's city meshes share big vertex buffers, so ~1-3 GB/s went through the 64 MiB vertex ring, which then wrapped
-# every 41-130 ms (as little as ~1 frame; up to MAX_FRAMES_RENDERING=3 frames are in flight, and a wrap has no GPU sync):
-# vertex data still queued for the GPU was overwritten = flickering stretched geometry. Now only [min index, max index] is
-# copied and drawIndexed gets vertexOffset = -min index (exact; instanced and stride-0 streams are copied whole).
-[=[#include <vitox_vertex_realign.h> // Vitox M9A.8: 4-byte aligned vertex streams]=]
-[=[#include <vitox_vertex_realign.h> // Vitox M9A.8: 4-byte aligned vertex streams
-#ifdef VITOX_UWP
-static thread_local uint32_t vitox_base_vertex = 0; // Vitox M9A.10: lowest index of the draw being recorded (memory mapping off)
-#endif]=]
-[=[        context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, indices_ptr);
+[=[#include <spdlog/fmt/bin_to_hex.h>
+extern int vitox_texdiag_mode; // Vitox 0.2.0.12 (m9a6_texture_cache.cpp)
+#include <atomic>
+std::atomic<uint64_t> vitox_tex_generation{ 0 }; // Vitox 0.2.0.49: texture images created (m9a6_vk_texture.cpp)
 ]=]
-[=[#ifdef VITOX_UWP
-        {
-            // Vitox M9A.10: the lowest index used; bind_vertex_streams copies from there.
-            // 0.0.24.161: the indices themselves are rebased (minus that lowest index) and drawIndexed gets vertexOffset 0,
-            // instead of a negative vertexOffset (dzn emulates base vertex; GR floor/walls index into shared level buffers).
-            uint32_t vitox_min = UINT32_MAX;
-            if (format == SCE_GXM_INDEX_FORMAT_U16) {
-                const uint16_t *d = static_cast<const uint16_t *>(indices_ptr);
-                for (uint32_t k = 0; k < count; k++)
-                    vitox_min = std::min<uint32_t>(vitox_min, d[k]);
-            } else {
-                const uint32_t *d = static_cast<const uint32_t *>(indices_ptr);
-                for (uint32_t k = 0; k < count; k++)
-                    vitox_min = std::min<uint32_t>(vitox_min, d[k]);
-            }
-            vitox_base_vertex = (count && vitox_min <= 0x7fffffffu) ? vitox_min : 0;
-            if (vitox_base_vertex) {
-                static thread_local std::vector<uint8_t> vitox_rebased;
-                vitox_rebased.resize(index_buffer_size);
-                if (format == SCE_GXM_INDEX_FORMAT_U16) {
-                    const uint16_t *d = static_cast<const uint16_t *>(indices_ptr);
-                    uint16_t *o = reinterpret_cast<uint16_t *>(vitox_rebased.data());
-                    for (uint32_t k = 0; k < count; k++)
-                        o[k] = static_cast<uint16_t>(d[k] - vitox_base_vertex);
-                } else {
-                    const uint32_t *d = static_cast<const uint32_t *>(indices_ptr);
-                    uint32_t *o = reinterpret_cast<uint32_t *>(vitox_rebased.data());
-                    for (uint32_t k = 0; k < count; k++)
-                        o[k] = d[k] - vitox_base_vertex;
-                }
-                indices_ptr = vitox_rebased.data();
-            }
+[=[    bool need_vert_descr = (vertex_textures_count != context.last_vert_texture_count);
+    bool need_frag_descr = (fragment_texture_count != context.last_frag_texture_count);
+]=]
+[=[    bool need_vert_descr = (vertex_textures_count != context.last_vert_texture_count);
+    bool need_frag_descr = (fragment_texture_count != context.last_frag_texture_count);
+    // Vitox 0.2.0.12 (Killzone Mercenary wrong textures): the reuse test compared VkImageView handle VALUES. On Dozen a
+    // handle is a heap pointer, so a view created after an evicted texture's view was destroyed can get the same value:
+    // the descriptor set was then reused and still pointed at the freed image (other data, different every run).
+    // Descriptors are now written for every draw (mode 8 = upstream reuse, for comparison).
+    // 0.2.0.49: only when a texture image was created since the last forced write (vitox_tex_generation, bumped by
+    // configure_texture) - writing every draw cost ~2.6 us per draw on the render thread. Mode 28 = every draw (0.2.0.12).
+    {
+        static uint64_t vitox_seen_generation = ~0ull;
+        const uint64_t vitox_gen = vitox_tex_generation.load(std::memory_order_relaxed);
+        if (::vitox_texdiag_mode == 28 || (::vitox_texdiag_mode != 8 && vitox_gen != vitox_seen_generation)) {
+            vitox_seen_generation = vitox_gen;
+            need_vert_descr = true;
+            need_frag_descr = true;
         }
-#endif
-        context.index_stream_ring_buffer.allocate(context.prerender_cmd, index_buffer_size, indices_ptr);
-]=]
-[=[#ifdef VITOX_UWP
-                // Vitox M9A.8: repack a stream with an unaligned attribute offset/stride]=]
-[=[#ifdef VITOX_UWP
-                // Vitox M9A.10: copy only from the draw's lowest index (0.0.24.161: the index copy is rebased by the same amount)
-                {
-                    const SceGxmVertexStream &vitox_bs = vertex_program.streams[i];
-                    const uint64_t vitox_skip = (uint64_t)vitox_base_vertex * vitox_bs.stride;
-                    if (vitox_skip && !gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(vitox_bs.indexSource)) && vitox_skip < stream_size) {
-                        stream += vitox_skip;
-                        stream_size -= static_cast<uint32_t>(vitox_skip);
-                    }
-                }
-#endif
-#ifdef VITOX_UWP
-                // Vitox M9A.8: repack a stream with an unaligned attribute offset/stride]=]
-)
+    }
+]=])
 # M6B.1 (BUILD-ONLY): Vulkan-only generic renderer. The generic TUs below dispatch on renderer.current_backend;
 # each `case Backend::OpenGL:` block (always directly followed by `case Backend::Vulkan:` in the same switch) and
 # each <renderer/gl/*.h> include is wrapped in #ifndef VITOX_UWP. Nothing is stubbed: with GL compiled out,
@@ -2182,10 +3430,36 @@ function(vitox_strip_gl_dispatch src_rel dst_name expected_cases expected_includ
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_src}")
     file(READ "${_src}" _t)
     string(REPLACE "\r\n" "\n" _t "${_t}")
+    # upstream-sync (late 2026): scene.cpp ends the GL scene in an if/else-if, not a switch case
+    string(REPLACE "    } else if (renderer.current_backend == Backend::OpenGL) {\n        // the render target is no longer read as it was at the scene start\n        static_cast<gl::GLState &>(renderer).surface_cache.end_scene();\n    }\n"
+        "    }\n#ifndef VITOX_UWP // Vitox vk-only: no OpenGL on Xbox UWP\n    else if (renderer.current_backend == Backend::OpenGL) {\n        static_cast<gl::GLState &>(renderer).surface_cache.end_scene();\n    }\n#endif\n" _t "${_t}")
+    # Vitox 0.3.2.9 DIAGNOSTIC: texdiag 36 keeps the color output of color-less scenes (upstream 141dce00 off)
+    string(REPLACE "    const bool skip_color_output = !has_color_surface && !record.is_maskupdate && !(target && target->color_observed_without_surface);"
+        "    const bool skip_color_output = ::vitox_texdiag_mode != 36 && !has_color_surface && !record.is_maskupdate && !(target && target->color_observed_without_surface);" _t "${_t}")
+    # Vitox 0.3.3.6 DIAGNOSTIC: texdiag 47 = disabled depth-stencil record handled as before upstream 197b5e14
+    string(REPLACE "        render_context->record.depth_stencil_surface = {};
+        render_context->record.depth_stencil_surface.background_depth = 1.0f;
+        render_context->record.depth_stencil_surface.mask = 1;
+        render_context->record.depth_stencil_surface.unk2 = 1;
+"
+        "        if (::vitox_texdiag_mode == 47) {
+            render_context->record.depth_stencil_surface.depth_data.reset();
+            render_context->record.depth_stencil_surface.stencil_data.reset();
+            render_context->record.depth_stencil_surface.mask = 1;
+        } else {
+        render_context->record.depth_stencil_surface = {};
+        render_context->record.depth_stencil_surface.background_depth = 1.0f;
+        render_context->record.depth_stencil_surface.mask = 1;
+        render_context->record.depth_stencil_surface.unk2 = 1;
+        }
+" _t "${_t}")
+    if (dst_name STREQUAL "vkonly_scene.cpp")
+        string(PREPEND _t "extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC (texdiag 36)\n")
+    endif()
     string(REGEX MATCHALL "#include <renderer/gl/[a-z_]+\\.h>" _incs "${_t}")
     list(LENGTH _incs _ninc)
     if (NOT _ninc EQUAL expected_includes)
-        message(FATAL_ERROR "Vitox vk-only ${dst_name}: expected ${expected_includes} <renderer/gl/*.h> includes in ${src_rel}, found ${_ninc}")
+                vitox_guard_fail( "Vitox vk-only ${dst_name}: expected ${expected_includes} <renderer/gl/*.h> includes in ${src_rel}, found ${_ninc}")
     endif()
     string(REGEX REPLACE "(#include <renderer/gl/[a-z_]+\\.h>)" "#ifndef VITOX_UWP // Vitox vk-only\n\\1\n#endif" _t "${_t}")
     # renderer/gl/state.h was these TUs' (transitive) source of the full Config definition
@@ -2208,7 +3482,7 @@ function(vitox_strip_gl_dispatch src_rel dst_name expected_cases expected_includ
         string(SUBSTRING "${_t}" ${_ls} -1 _rest)
         string(FIND "${_rest}" "case Backend::Vulkan:" _v)
         if (_v EQUAL -1)
-            message(FATAL_ERROR "Vitox vk-only ${dst_name}: GL case #${_n} in ${src_rel} is not followed by case Backend::Vulkan:")
+                        vitox_guard_fail( "Vitox vk-only ${dst_name}: GL case #${_n} in ${src_rel} is not followed by case Backend::Vulkan:")
         endif()
         string(SUBSTRING "${_rest}" 0 ${_v} _vhead)
         string(FIND "${_vhead}" "\n" _ve REVERSE) # end of the GL block = start of the Vulkan case line
@@ -2219,14 +3493,14 @@ function(vitox_strip_gl_dispatch src_rel dst_name expected_cases expected_includ
         math(EXPR _gp "${_gp} + ${_gl_len}")
         string(SUBSTRING "${_block}" ${_gp} -1 _body)
         if (_body MATCHES "switch[ \t]*\\(|[ \t]case[ \t]|default:")
-            message(FATAL_ERROR "Vitox vk-only ${dst_name}: GL case #${_n} in ${src_rel} contains another switch label:\n${_block}")
+                        vitox_guard_fail( "Vitox vk-only ${dst_name}: GL case #${_n} in ${src_rel} contains another switch label:\n${_block}")
         endif()
         string(APPEND _out "${_before}#ifndef VITOX_UWP // Vitox vk-only: no OpenGL on Xbox UWP\n${_block}#endif\n")
         math(EXPR _n "${_n} + 1")
     endwhile()
     string(APPEND _out "${_t}")
     if (NOT _n EQUAL expected_cases)
-        message(FATAL_ERROR "Vitox vk-only ${dst_name}: expected ${expected_cases} OpenGL cases in ${src_rel}, found ${_n}")
+                vitox_guard_fail( "Vitox vk-only ${dst_name}: expected ${expected_cases} OpenGL cases in ${src_rel}, found ${_n}")
     endif()
     file(WRITE "${_dst}.tmp" "${_out}")
     file(COPY_FILE "${_dst}.tmp" "${_dst}" ONLY_IF_DIFFERENT)
@@ -2256,6 +3530,15 @@ set(_m6c_sws_inc_new [=[#include <libswscale/swscale.h>
 #include <vitox_swscale_disabled.h> // Vitox M6C: swscale call sites compiled out (see core-build/CMakeLists.txt)
 #endif
 ]=])
+# upstream-sync: surface_cache.cpp now includes more headers inside its extern "C" block, so it gets its own anchor
+set(_m6c_sws_inc_sc [=[#include <cmath>
+}
+]=])
+string(REPLACE "#include <libswscale/swscale.h>
+}
+" "#include <cmath>
+}
+" _m6c_sws_inc_sc_new "${_m6c_sws_inc_new}")
 vitox_substitute(vita3k/renderer/src/texture/yuv.cpp m6c_yuv.cpp
 "${_m6c_sws_inc}" "${_m6c_sws_inc_new}"
 [=[static SwsContext *get_sws_context(]=]
@@ -2322,19 +3605,379 @@ vitox_substitute(vita3k/modules/SceCommonDialog/SceCommonDialog.cpp vx_SceCommon
     if (const SceMsgDialogParam *vp = param.get(emuenv.mem))
         LOG_INFO("Vitox msg dialog: Init mode {} thread {}", static_cast<int>(vp->mode), thread_id);
 ]=])
+# 0.2.0.1 (Sly Cooper: Thieves in Time endless "signed out of PSN" message): the game calls sceNpCheckCallback every
+# frame, and upstream ran every service-state callback on every call. Each SIGNED_OUT delivery made the game open its
+# notice again (890 sceNpCheckCallback = 890 sceMsgDialogInit in 30 s). The Vita reports a state change once, so each
+# registered callback now gets the current state once, then only when it changes.
+vitox_substitute(vita3k/modules/SceNpManager/SceNpManager.cpp vx_SceNpManager.cpp
+[=[#include <util/tracy.h>
+]=]
+[=[#include <util/tracy.h>
+
+// Vitox 0.2.0.1: last service state delivered to each registered callback (key = callback id)
+static std::mutex vitox_np_delivered_mutex;
+static std::map<int, int> vitox_np_delivered;
+]=]
+[=[    for (auto &[_, np_callback] : emuenv.np.cbs) {
+        thread->call_guest(np_callback.pc, { static_cast<uint32_t>(state), 0, np_callback.data });
+    }
+]=]
+[=[    for (auto &[vitox_cid, np_callback] : emuenv.np.cbs) {
+        {
+            std::lock_guard<std::mutex> vitox_lock(vitox_np_delivered_mutex);
+            const auto vitox_it = vitox_np_delivered.find(vitox_cid);
+            if (vitox_it != vitox_np_delivered.end() && vitox_it->second == static_cast<int>(state))
+                continue;
+            vitox_np_delivered[vitox_cid] = static_cast<int>(state);
+        }
+        LOG_INFO("Vitox NP: service state {} delivered to callback {} (once per change)", static_cast<int>(state), vitox_cid);
+        thread->call_guest(np_callback.pc, { static_cast<uint32_t>(state), 0, np_callback.data });
+    }
+]=]
+[=[    emuenv.np.cbs.emplace(cid, sceNpServiceStateCallback);
+]=]
+[=[    emuenv.np.cbs.emplace(cid, sceNpServiceStateCallback);
+    {
+        std::lock_guard<std::mutex> vitox_lock(vitox_np_delivered_mutex);
+        vitox_np_delivered.erase(cid); // a new registration gets the current state on the next sceNpCheckCallback
+    }
+]=]
+[=[    if (emuenv.np.state_cb_id) {
+        emuenv.np.cbs.erase(emuenv.np.state_cb_id);
+]=]
+[=[    if (emuenv.np.state_cb_id) {
+        {
+            std::lock_guard<std::mutex> vitox_lock(vitox_np_delivered_mutex);
+            vitox_np_delivered.erase(emuenv.np.state_cb_id);
+        }
+        emuenv.np.cbs.erase(emuenv.np.state_cb_id);
+]=])
+set_property(SOURCE "${CMAKE_BINARY_DIR}/vitox-patched/vx_SceNpManager.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${VITA3K}/vita3k/modules/SceNpManager")
 vitox_substitute(vita3k/renderer/src/vulkan/surface_cache.cpp m6c_surface_cache.cpp
-"${_m6c_sws_inc}" "${_m6c_sws_inc_new}"
+[=[    if (is_same_image || (start_sourced_line != 0) || (start_x != 0) || (info.width != width) || (info.height != height) || (info.format != base_format)) {
+]=]
+[=[    if (is_same_image || (start_sourced_line != 0) || (start_x != 0) || (info.width != width) || (info.height != height) || (info.format != base_format)) {
+        // Vitox 0.2.0.70 (speckles and rainbow patches at internal resolutions above 1x, seen in a deferred-lighting
+        // game): a render target with 8-byte pixels is read back as a texture of 4-byte texels that is twice as wide,
+        // through two views (byte offset 0 = first word of each pixel, byte offset 4 = second word), point sampled at
+        // the centre of the even guest texels. Upscaled by m, that centre falls exactly on the boundary between the two
+        // words of a host pixel, so the sampler picked either word at random. The coordinates are moved by (m - 1) / 2
+        // host texels onto the centre of the wanted word (no change at 1x). Mode 32 = opposite direction, 33 = no shift.
+        if (bytes_per_pixel_in_store == 2 * bytes_per_pixel_requested && state.res_multiplier > 1.0f && width > 0 && vitox_texdiag_mode != 33)
+            texture_viewport->offset.first = (state.res_multiplier - 1.0f) * (vitox_texdiag_mode == 32 ? -0.5f : 0.5f) / static_cast<float>(width);
+]=]
+[=[                .setBufferOffset(start_x * bytes_per_pixel_requested)
+]=]
+[=[                // Vitox 0.2.0.70: a view that starts inside a wider store pixel (the second word, see above) starts that many
+                // BYTES into the upscaled store pixel; scaling the texel offset skipped a whole host pixel at 2x
+                .setBufferOffset(bytes_per_pixel_in_store > bytes_per_pixel_requested
+                        ? static_cast<uint32_t>(((data_delta % stride_bytes) / bytes_per_pixel_in_store) * state.res_multiplier) * bytes_per_pixel_in_store + (data_delta % stride_bytes) % bytes_per_pixel_in_store
+                        : start_x * bytes_per_pixel_requested)
+]=]
+[=[    if (state.features.use_texture_viewport && base_format == info.format) {
+]=]
+[=[    // Vitox 0.2.0.69 (Killzone Mercenary "smushed" glow around text): a small CLAMP-addressed texture that is a window
+    // into a larger render target (each glyph cell of the font atlas, blurred one by one into the glow atlas) must clamp
+    // at ITS OWN edges. The texture viewport only offsets the coordinates into the whole surface, so the blur taps that
+    // leave the cell sampled the neighbouring glyphs. Such textures get their own cropped copy (real sampler clamp).
+    const bool vitox_crop_clamped = texture.uaddr_mode == SCE_GXM_TEXTURE_ADDR_CLAMP && texture.vaddr_mode == SCE_GXM_TEXTURE_ADDR_CLAMP
+        && original_width <= 128 && original_height <= 128
+        && (start_x != 0 || start_sourced_line != 0 || original_width < info.original_width || original_height < info.original_height);
+    if (state.features.use_texture_viewport && base_format == info.format && !vitox_crop_clamped) {
+]=]
+[=[ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
+]=]
+[=[// Vitox 0.2.0.53 (Killzone Mercenary auto-exposure): with memory mapping off (Dozen has no bufferDeviceAddress) nothing
+// ever writes rendered pixels back to guest memory, so sceGxmTransferDownscale of a render target scaled zeros. The game
+// reduces a 384x64 strip of a render target to 24x4 every frame to measure scene brightness; with zeros it saw a black
+// scene and pushed exposure to the maximum. The source region is now read back from the GPU image: the copy issued for
+// one call is written to guest memory at the next call for the same region (one frame late, no GPU wait in the frame);
+// only the very first call waits. Upscaled surfaces are box-filtered back to guest resolution on the CPU.
+namespace {
+struct VitoxRegionReadback {
+    vkutil::Buffer buffer;
+    vk::Fence fence;
+    vk::CommandBuffer cmd;
+    bool pending = false;
+    uint32_t gpu_w = 0, gpu_h = 0, mul = 1;
+    vk::ComponentSwizzle swizzle_r = vk::ComponentSwizzle::eR;
+};
+std::map<uint64_t, std::unique_ptr<VitoxRegionReadback>> vitox_region_readbacks;
+} // namespace
+
+// Vitox 0.2.0.55 DIAGNOSTIC: every cached colour surface (GPU content) into one file: "VXSD", then per surface
+// u32 address, gpu width, gpu height, guest width, guest height, VkFormat, byte count, then the pixels (tightly packed).
+void VKSurfaceCache::vitox_dump_surfaces(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return;
+    fwrite("VXSD", 1, 4, f);
+    uint32_t n = 0;
+    for (const auto &[addr, info] : color_address_lookup) {
+        if (!info->texture.image || info->width == 0 || info->height == 0)
+            continue;
+        const uint32_t bpp = vk::blockSize(info->texture.format);
+        const uint32_t bytes = static_cast<uint32_t>(info->width) * info->height * bpp;
+        vkutil::Buffer buf(bytes);
+        buf.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+        vk::CommandBuffer cmd = vkutil::create_single_time_command(state.device, state.general_command_pool);
+        const vk::BufferImageCopy region{ .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = vkutil::color_subresource_layer,
+            .imageOffset = { 0, 0, 0 }, .imageExtent = { info->width, info->height, 1 } };
+        cmd.copyImageToBuffer(info->texture.image, vk::ImageLayout::eGeneral, buf.buffer, region);
+        vkutil::end_single_time_command(state.device, state.general_queue, state.general_command_pool, cmd);
+        const uint32_t hdr[7] = { addr, info->width, info->height, info->original_width, info->original_height, static_cast<uint32_t>(info->texture.format), bytes };
+        fwrite(hdr, sizeof(hdr), 1, f);
+        fwrite(buf.mapped_data, 1, bytes, f);
+        n++;
+    }
+    fclose(f);
+    LOG_INFO("Vitox scenediag: dumped {} colour surfaces to {}", n, path);
+}
+
+// Vitox 0.2.0.58: the cached colour surface whose guest memory contains the address (nullptr if none)
+const ColorSurfaceCacheInfo *VKSurfaceCache::vitox_find_surface(Address address, Address *base) {
+    auto ite = color_address_lookup.upper_bound(address);
+    if (ite == color_address_lookup.begin())
+        return nullptr;
+    --ite;
+    if (ite->first + ite->second->total_bytes <= address)
+        return nullptr;
+    if (base)
+        *base = ite->first;
+    return ite->second;
+}
+
+bool VKSurfaceCache::vitox_read_surface_region(MemState &mem, Address address, uint32_t width, uint32_t height, uint32_t stride_bytes) {
+    if (state.features.enable_memory_mapping || width == 0 || height == 0 || width > 4096 || height > 4096 || stride_bytes < width * 4)
+        return false;
+    auto ite = color_address_lookup.upper_bound(address);
+    if (ite == color_address_lookup.begin())
+        return false;
+    --ite;
+    ColorSurfaceCacheInfo &info = *ite->second;
+    if (ite->first + info.total_bytes <= address)
+        return false;
+    if (info.format != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 || info.tiling != SurfaceTiling::Linear || info.stride_bytes != stride_bytes || !info.texture.image)
+        return false;
+    if (info.texture.format != vk::Format::eR8G8B8A8Unorm && info.texture.format != vk::Format::eR8G8B8A8Srgb)
+        return false;
+    const uint32_t delta = address - ite->first;
+    const uint32_t x0 = (delta % stride_bytes) / 4, y0 = delta / stride_bytes;
+    const uint32_t mul = std::max<uint32_t>(1, static_cast<uint32_t>(state.res_multiplier + 0.5f));
+    if ((x0 + width) * mul > info.width || (y0 + height) * mul > info.height)
+        return false;
+
+    const uint64_t key = (static_cast<uint64_t>(address) << 32) | (static_cast<uint64_t>(width) << 16) | height;
+    std::unique_ptr<VitoxRegionReadback> &slot = vitox_region_readbacks[key];
+    if (!slot)
+        slot = std::make_unique<VitoxRegionReadback>();
+    VitoxRegionReadback &rb = *slot;
+
+    bool wrote = false;
+    const auto finish = [&]() {
+        const auto result = state.device.waitForFences(rb.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        state.device.resetFences(rb.fence);
+        state.device.freeCommandBuffers(state.general_command_pool, rb.cmd);
+        rb.pending = false;
+        if (result != vk::Result::eSuccess || rb.gpu_w != width * rb.mul || rb.gpu_h != height * rb.mul || !rb.buffer.mapped_data)
+            return;
+        const uint8_t *src = static_cast<const uint8_t *>(rb.buffer.mapped_data);
+        uint8_t *dst = Ptr<uint8_t>(address).get(mem);
+        const uint32_t m = rb.mul, div = m * m;
+        for (uint32_t y = 0; y < height; y++) {
+            uint8_t *row = dst + static_cast<size_t>(y) * stride_bytes;
+            for (uint32_t x = 0; x < width; x++) {
+                uint32_t acc[4] = { 0, 0, 0, 0 };
+                for (uint32_t sy = 0; sy < m; sy++) {
+                    const uint8_t *p = src + (static_cast<size_t>(y * m + sy) * rb.gpu_w + static_cast<size_t>(x) * m) * 4;
+                    for (uint32_t sx = 0; sx < m; sx++, p += 4) {
+                        acc[0] += p[0];
+                        acc[1] += p[1];
+                        acc[2] += p[2];
+                        acc[3] += p[3];
+                    }
+                }
+                const uint8_t c[4] = { static_cast<uint8_t>((acc[0] + div / 2) / div), static_cast<uint8_t>((acc[1] + div / 2) / div),
+                    static_cast<uint8_t>((acc[2] + div / 2) / div), static_cast<uint8_t>((acc[3] + div / 2) / div) };
+                uint8_t *o = row + static_cast<size_t>(x) * 4;
+                switch (rb.swizzle_r) { // same byte orders as perform_post_surface_sync
+                case vk::ComponentSwizzle::eB: // BGRA
+                    o[0] = c[2], o[1] = c[1], o[2] = c[0], o[3] = c[3];
+                    break;
+                case vk::ComponentSwizzle::eA: // ABGR
+                    o[0] = c[3], o[1] = c[2], o[2] = c[1], o[3] = c[0];
+                    break;
+                case vk::ComponentSwizzle::eG: // ARGB
+                    o[0] = c[3], o[1] = c[0], o[2] = c[1], o[3] = c[2];
+                    break;
+                default:
+                    o[0] = c[0], o[1] = c[1], o[2] = c[2], o[3] = c[3];
+                    break;
+                }
+            }
+        }
+        wrote = true;
+    };
+    if (rb.pending)
+        finish(); // last frame's copy
+
+    const vk::DeviceSize bytes = static_cast<vk::DeviceSize>(width) * mul * height * mul * 4;
+    if (!rb.buffer.buffer || rb.buffer.size < bytes) {
+        if (rb.buffer.buffer)
+            state.frame().destroy_queue.add_buffer(rb.buffer);
+        rb.buffer = vkutil::Buffer(bytes);
+        rb.buffer.init_buffer(vk::BufferUsageFlagBits::eTransferDst, vkutil::vma_mapped_alloc);
+    }
+    if (!rb.fence)
+        rb.fence = state.device.createFence({});
+    rb.cmd = vkutil::create_single_time_command(state.device, state.general_command_pool);
+    const vk::BufferImageCopy region{ .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0, .imageSubresource = vkutil::color_subresource_layer,
+        .imageOffset = { static_cast<int32_t>(x0 * mul), static_cast<int32_t>(y0 * mul), 0 }, .imageExtent = { width * mul, height * mul, 1 } };
+    rb.cmd.copyImageToBuffer(info.texture.image, vk::ImageLayout::eGeneral, rb.buffer.buffer, region);
+    rb.cmd.end();
+    vk::SubmitInfo submit_info{};
+    submit_info.setCommandBuffers(rb.cmd);
+    state.general_queue.submit(submit_info, rb.fence);
+    rb.pending = true;
+    rb.gpu_w = width * mul;
+    rb.gpu_h = height * mul;
+    rb.mul = mul;
+    rb.swizzle_r = info.swizzle.r;
+    if (!wrote)
+        finish(); // first use of this region: nothing older to write, wait for this copy
+    return wrote;
+}
+
+ColorSurfaceCacheInfo *VKSurfaceCache::perform_surface_sync() {
+]=]
+[=[        } else {
+            casted->texture.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst);
+        }
+]=]
+[=[        } else {
+            casted->texture.transition_to_discard(cmd_buffer, vkutil::ImageLayout::TransferDst);
+            // Vitox 0.2.0.51: a reused cast copy is discarded, so its uncovered part is undefined again - clear it too
+            vk::ClearColorValue vitox_black{ std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
+            cmd_buffer.clearColorImage(casted->texture.image, vk::ImageLayout::eTransferDstOptimal, vitox_black, vkutil::color_subresource_range);
+        }
+]=]
+"${_m6c_sws_inc_sc}" "${_m6c_sws_inc_sc_new}"
+[=[#include <util/vector_utils.h>
+]=]
+[=[#include <util/vector_utils.h>
+extern int vitox_texdiag_mode; // Vitox 0.2.0.7 DIAGNOSTIC (m9a6_texture_cache.cpp): mode 5 paints new surfaces magenta
+#include <atomic>
+extern std::atomic<int> vitox_scene_diag_frames; // Vitox 0.2.0.53 DIAGNOSTIC (m6c_transfer.cpp)
+#include <set> // Vitox 0.2.0.20 DIAGNOSTIC
+]=]
+[=[    if (*ite->second->dirty)
+        // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
+        return std::nullopt;
+
+    const vk::ComponentMapping swizzle = texture::translate_swizzle(gxm::get_format(texture));
+]=]
+[=[    // Vitox 0.3.0.4: the dirty check moved below the alias search
+    const vk::ComponentMapping swizzle = texture::translate_swizzle(gxm::get_format(texture));
+]=]
+[=[    overlap = (overlap && (ite->first + ite->second->total_bytes) > address);
+
+    if (!overlap)
+        return std::nullopt;
+]=]
+[=[    overlap = (overlap && (ite->first + ite->second->total_bytes) > address);
+    if (!overlap && ite != color_address_lookup.end() && ite->first <= address) {
+        // Vitox 0.3.0.5 (LittleBigPlanet, see the 0.3.0.4 alias search below): the surface with the highest start address
+        // can END before the texture while an earlier, larger surface still covers it (the post-process atlas around the
+        // shadow map). Take the closest earlier surface that covers the address; the alias search below checks the rest.
+        auto vitox_it = ite;
+        for (int vitox_steps = 0; vitox_it != color_address_lookup.begin() && vitox_steps < 64; ++vitox_steps) {
+            --vitox_it;
+            if (vitox_it->first + vitox_it->second->total_bytes > address) {
+                ite = vitox_it;
+                overlap = true;
+                break;
+            }
+        }
+    }
+
+    if (!overlap)
+        return std::nullopt;
+]=]
+[=[    uint32_t total_surface_size = stride_bytes * original_height;
+
+    ColorSurfaceCacheInfo &info = *ite->second;
+]=]
+[=[    uint32_t total_surface_size = stride_bytes * original_height;
+
+    // Vitox 0.3.0.4 (LittleBigPlanet PS Vita grey screen, upstream issue 3288): surfaces can alias. The game renders its
+    // post-process atlas (768x1024 RGBA8) over memory that also holds its 768x768 16-bit shadow map, then reads atlas
+    // windows back as linear-strided textures. The lookup above only takes the surface with the highest start address
+    // (the shadow map): stride mismatch -> served from guest memory, which the GPU never wrote (no memory mapping here;
+    // desktop Vita3K maps surfaces to guest memory, which hid this), so the composite read white. Look further down
+    // for a clean surface that also covers the texture with the same tiling and byte stride, rendered no earlier.
+    if (ite->second->tiling != tiling || ite->second->stride_bytes != stride_bytes || *ite->second->dirty) {
+        auto vitox_it = ite;
+        for (int vitox_steps = 0; vitox_it != color_address_lookup.begin() && vitox_steps < 64; ++vitox_steps) {
+            --vitox_it;
+            const ColorSurfaceCacheInfo &c = *vitox_it->second;
+            if (vitox_it->first + c.total_bytes > address && !*c.dirty && c.tiling == tiling && c.stride_bytes == stride_bytes
+                && (*ite->second->dirty || c.last_frame_rendered >= ite->second->last_frame_rendered)) {
+                static int vitox_alias_logged = 0;
+                if (vitox_alias_logged < 16 && ++vitox_alias_logged)
+                    LOG_INFO("Vitox 0.3.0.4 alias: tex 0x{:08X} stride {} -> surface 0x{:08X} {}x{} (instead of 0x{:08X} stride {})", address, stride_bytes,
+                        vitox_it->first, c.original_width, c.original_height, ite->first, ite->second->stride_bytes);
+                ite = vitox_it;
+                break;
+            }
+        }
+    }
+    if (*ite->second->dirty)
+        // Guest wrote to the surface backing memory since it was rendered, so GPU data is stale.
+        return std::nullopt;
+
+    ColorSurfaceCacheInfo &info = *ite->second;
+    { // Vitox 0.2.0.20 DIAGNOSTIC: each distinct texture served from (or compared against) a colour surface, once
+        static std::set<uint64_t> vitox_seen;
+        const uint64_t vitox_key = (static_cast<uint64_t>(address) << 24) ^ (static_cast<uint64_t>(base_format) << 8) ^ (original_width << 12) ^ original_height;
+        if (original_width >= 64 && vitox_seen.size() < 600 && vitox_seen.insert(vitox_key).second)
+            LOG_INFO("Vitox surftex: tex 0x{:08X} {}x{} cfmt 0x{:X} type {} tiling {} stride {} | surface 0x{:08X} {}x{} fmt 0x{:X} tiling {} stride {} bytes {}",
+                address, original_width, original_height, static_cast<uint32_t>(base_format), static_cast<uint32_t>(texture.texture_type()), static_cast<int>(tiling), stride_bytes,
+                ite->first, info.original_width, info.original_height, static_cast<uint32_t>(info.format), static_cast<int>(info.tiling), info.stride_bytes, info.total_bytes);
+    }
+    if (::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0) { // Vitox 0.2.0.53 DIAGNOSTIC window
+        const VKContext *vitox_c = reinterpret_cast<VKContext *>(state.context);
+        const uint32_t vitox_d = address - ite->first;
+        LOG_INFO("Vitox scenediag: SURFTEX scene {} tex 0x{:08X} {}x{} at {},{} of surface 0x{:08X} {}x{} | same image {} | dirty {} | last rendered frame {}",
+            vitox_c->scene_timestamp, address, original_width, original_height, stride_bytes ? (vitox_d % stride_bytes) / 4 : 0, stride_bytes ? vitox_d / stride_bytes : 0,
+            ite->first, info.original_width, info.original_height,
+            (vitox_c->current_color_view == info.texture.view), *info.dirty, info.last_frame_rendered);
+    }
+]=]
+[=[    vk::ClearColorValue clear_color{ std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
+]=]
+[=[    vk::ClearColorValue clear_color{ vitox_texdiag_mode == 5 ? std::array<float, 4>({ 1.0f, 0.0f, 1.0f, 1.0f }) : std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
+]=]
+[=[            casted->texture.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst);
+]=]
+[=[            casted->texture.transition_to(cmd_buffer, vkutil::ImageLayout::TransferDst);
+            { // Vitox 0.2.0.7 DIAGNOSTIC mode 5: magenta. 0.2.0.50: otherwise black - the part of a cast copy the source
+                // surface does not cover was left uninitialised (Dozen images hold old memory): Killzone's blur showed a band of
+                // coloured garbage along the top edge, Uncharted bands at the top and bottom
+                vk::ClearColorValue vitox_mg{ vitox_texdiag_mode == 5 ? std::array<float, 4>({ 1.0f, 0.0f, 1.0f, 1.0f }) : std::array<float, 4>({ 0.0f, 0.0f, 0.0f, 0.0f }) };
+                cmd_buffer.clearColorImage(casted->texture.image, vk::ImageLayout::eTransferDstOptimal, vitox_mg, vkutil::color_subresource_range);
+            }
+]=]
 [=[    return format != SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10;
 }]=]
 [=[    return format != SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10
         && format != SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4; // Vitox 0.1.1.3: stored as RGBA8 (gxm_to_vulkan), no 16-bit write-back
 }]=]
-[=[    image.init_image(surface_usages, vkutil::default_comp_mapping, image_create_flags, image_info_pNext);
+[=[    image.init_image(surface_usages, vkutil::default_comp_mapping, image_create_flags, image_info_pNext, info_added.mip_levels);
 ]=]
 [=[    // Vitox 0.1.1.2 (Killzone Mercenary render-thread abort in init_image): a failed colour-surface creation threw out of
     // the render thread. Log the shape and the Vulkan result, then retry with only the usages a surface needs.
     try {
-        image.init_image(surface_usages, vkutil::default_comp_mapping, image_create_flags, image_info_pNext);
+        image.init_image(surface_usages, vkutil::default_comp_mapping, image_create_flags, image_info_pNext, info_added.mip_levels);
     } catch (const std::exception &vitox_e) {
         static uint32_t vitox_fail_logs = 0;
         if (vitox_fail_logs++ < 32)
@@ -2342,7 +3985,7 @@ vitox_substitute(vita3k/renderer/src/vulkan/surface_cache.cpp m6c_surface_cache.
                 width, height, original_width, original_height, color->strideInPixels, state.res_multiplier, vk::to_string(vk_format),
                 vk::to_string(surface_usages), vk::to_string(image_create_flags), vitox_e.what(), color_address_lookup.size());
         const vk::ImageUsageFlags vitox_min = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
-        image.init_image(vitox_min, vkutil::default_comp_mapping, image_create_flags, image_info_pNext);
+        image.init_image(vitox_min, vkutil::default_comp_mapping, image_create_flags, image_info_pNext, info_added.mip_levels);
         if (vitox_fail_logs <= 32)
             LOG_ERROR("Vitox surface: retry with usage {} OK", vk::to_string(vitox_min));
     }
@@ -2508,8 +4151,18 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
         return TextureLookupResult{ r8.img->view, vkutil::ImageLayout::SampledImage, vk::Format::eR8Unorm };
     }
 #endif
-]=])
+]=]
+[=[            casted->texture.transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);]=]
+[=[            casted->texture.transition_to(cmd_buffer, vitox_texdiag_mode == 22 ? vkutil::ImageLayout::ColorAttachmentReadWrite : vkutil::ImageLayout::SampledImage); // Vitox 0.3.2.9 DIAGNOSTIC: 22 = layout before upstream 0d36cee3]=])
 vitox_substitute(vita3k/renderer/src/transfer.cpp m6c_transfer.cpp
+# upstream-sync: overlapping LINEAR copies are handled upstream now (Vitox 0.2.0.31 port dropped)
+[=[namespace renderer {
+]=]
+[=[#include <cstring>
+#include <vector>
+
+namespace renderer {
+]=]
 "${_m6c_sws_inc}" "${_m6c_sws_inc_new}"
 [=[            // use ffmpeg with the avg filter
             SwsContext *ctx = sws_getContext(src->width, src->height, pixel_fmt, dst->width, dst->height, pixel_fmt, SWS_AREA, nullptr, nullptr, nullptr);
@@ -2549,6 +4202,85 @@ vitox_substitute(vita3k/renderer/src/transfer.cpp m6c_transfer.cpp
                 sws_freeContext(ctx);
             }
 #endif
+]=]
+[=[    downscale_operation();
+}
+]=]
+[=[    // Vitox 0.2.0.53: the source may be a render target that only exists on the GPU (see vitox_read_surface_region);
+    // texdiag 30 = old behaviour (guest memory as is)
+    if (renderer.current_backend == Backend::Vulkan && !renderer.features.enable_memory_mapping && ::vitox_texdiag_mode != 30
+        && src->stride > 0 && gxm::get_bits_per_pixel(src->format) == 32)
+        dynamic_cast<vulkan::VKState &>(renderer).surface_cache.vitox_read_surface_region(mem, src->address.address(), src->width, src->height, src->stride);
+    { // Vitox 0.2.0.53 DIAGNOSTIC: open a 2-frame scene/draw log window once, well into 3D rendering
+        static uint32_t vitox_calls = 0;
+        (void)vitox_calls;
+        if (::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0)
+            LOG_INFO("Vitox scenediag: DOWNSCALE src 0x{:08X} {}x{} -> dst 0x{:08X} {}x{}", src->address.address(), static_cast<uint32_t>(src->width), static_cast<uint32_t>(src->height),
+                dst->address.address(), static_cast<uint32_t>(dst->width), static_cast<uint32_t>(dst->height));
+    }
+    { // Vitox 0.2.0.52 DIAGNOSTIC: each distinct transfer downscale once - is the source a GPU colour surface, and what
+        // does its guest memory hold (memory mapping is off on Xbox, so nothing writes rendered pixels back)
+        static std::set<uint64_t> vitox_seen;
+        const uint64_t vitox_key = (static_cast<uint64_t>(src->address.address()) << 32) | dst->address.address();
+        if (renderer.current_backend == Backend::Vulkan && vitox_seen.size() < 48 && vitox_seen.insert(vitox_key).second) {
+            auto &vitox_vk = dynamic_cast<vulkan::VKState &>(renderer);
+            vulkan::Viewport vitox_vs{ 0, 0, static_cast<uint32_t>(src->width), static_cast<uint32_t>(src->height), 0, 0 };
+            vulkan::Viewport vitox_vd{ 0, 0, static_cast<uint32_t>(dst->width), static_cast<uint32_t>(dst->height), 0, 0 };
+            const bool vitox_ss = src->stride > 0 && static_cast<bool>(vitox_vk.surface_cache.sourcing_color_surface_for_presentation(src->address.cast<const void>(), src->stride / 4, vitox_vs));
+            const bool vitox_ds = dst->stride > 0 && static_cast<bool>(vitox_vk.surface_cache.sourcing_color_surface_for_presentation(dst->address.cast<const void>(), dst->stride / 4, vitox_vd));
+            const uint8_t *vitox_p = src->address.cast<uint8_t>().get(mem);
+            const size_t vitox_row = static_cast<size_t>(src->width) * (gxm::get_bits_per_pixel(src->format) / 8);
+            size_t vitox_nz_top = 0, vitox_nz_all = 0;
+            for (uint32_t y = 0; y < static_cast<uint32_t>(src->height); y++)
+                for (size_t x = 0; x < vitox_row; x++)
+                    if (vitox_p[static_cast<size_t>(y) * src->stride + x]) {
+                        vitox_nz_all++;
+                        if (y < 8)
+                            vitox_nz_top++;
+                    }
+            LOG_INFO("Vitox xfer downscale: src 0x{:08X} {}x{} stride {} fmt 0x{:X} surface {} (line {}) | dst 0x{:08X} {}x{} stride {} surface {} | src guest bytes non-zero: top 8 rows {}/{} all {}/{}",
+                src->address.address(), static_cast<uint32_t>(src->width), static_cast<uint32_t>(src->height), static_cast<int32_t>(src->stride), fmt::underlying(src->format), vitox_ss, vitox_vs.offset_y,
+                dst->address.address(), static_cast<uint32_t>(dst->width), static_cast<uint32_t>(dst->height), static_cast<int32_t>(dst->stride), vitox_ds,
+                vitox_nz_top, vitox_row * 8, vitox_nz_all, vitox_row * static_cast<size_t>(src->height));
+        }
+    }
+    downscale_operation();
+}
+]=]
+[=[    copy_operation();
+}
+]=]
+[=[    { // Vitox 0.2.0.52 DIAGNOSTIC: transfer copies that touch a GPU colour surface, each distinct pair once
+        static std::set<uint64_t> vitox_seen;
+        const uint64_t vitox_key = (static_cast<uint64_t>(images[0].address.address()) << 32) | images[1].address.address();
+        if (renderer.current_backend == Backend::Vulkan && vitox_seen.size() < 4096 && vitox_seen.insert(vitox_key).second) {
+            auto &vitox_vk = dynamic_cast<vulkan::VKState &>(renderer);
+            vulkan::Viewport vitox_vs{ 0, 0, static_cast<uint32_t>(images[0].width), static_cast<uint32_t>(images[0].height), 0, 0 };
+            vulkan::Viewport vitox_vd{ 0, 0, static_cast<uint32_t>(images[1].width), static_cast<uint32_t>(images[1].height), 0, 0 };
+            const bool vitox_ss = images[0].stride > 0 && static_cast<bool>(vitox_vk.surface_cache.sourcing_color_surface_for_presentation(images[0].address.cast<const void>(), images[0].stride / 4, vitox_vs));
+            const bool vitox_ds = images[1].stride > 0 && static_cast<bool>(vitox_vk.surface_cache.sourcing_color_surface_for_presentation(images[1].address.cast<const void>(), images[1].stride / 4, vitox_vd));
+            static uint32_t vitox_logged = 0;
+            if ((vitox_ss || vitox_ds) && vitox_logged++ < 48)
+                LOG_INFO("Vitox xfer copy: src 0x{:08X} {}x{} at {},{} stride {} fmt 0x{:X} surface {} | dst 0x{:08X} at {},{} stride {} surface {}",
+                    images[0].address.address(), static_cast<uint32_t>(images[0].width), static_cast<uint32_t>(images[0].height), static_cast<uint32_t>(images[0].x), static_cast<uint32_t>(images[0].y),
+                    static_cast<int32_t>(images[0].stride), fmt::underlying(src_fmt), vitox_ss,
+                    images[1].address.address(), static_cast<uint32_t>(images[1].x), static_cast<uint32_t>(images[1].y), static_cast<int32_t>(images[1].stride), vitox_ds);
+        }
+    }
+    copy_operation();
+}
+]=]
+[=[#include <cstring>
+#include <vector>
+]=]
+[=[#include <cstring>
+#include <atomic>
+#include <set>
+#include <vector>
+std::atomic<int> vitox_scene_diag_frames{ 0 }; // Vitox 0.2.0.53 DIAGNOSTIC: frames left in the scene/draw log window
+extern int vitox_texdiag_mode; // Vitox DIAGNOSTIC mode (m9a6_texture_cache.cpp)
+#include <string>
+std::string vitox_surfdump_path; // Vitox 0.2.0.55 DIAGNOSTIC: set by the launcher (LocalState texdump.bin)
 ]=])
 # M9A.10 EXPERIMENT (0.0.24.114): the per-draw stream/uniform ring buffers (memory mapping off) wrap to offset 0 with no
 # GPU synchronisation; Gravity Rush's huge vertex shaders reserve their whole uniform storage per draw. The rings go back
@@ -2585,9 +4317,100 @@ set(VITOX_M6B_RENDERER_SOURCES
     vulkan/sync_state.cpp # vulkan/texture.cpp: patched copy m9a6_vk_texture.cpp (0.0.24.51 diagnostic)
     texture/format.cpp # texture/cache.cpp: patched m9a6_texture_cache.cpp
     texture/palette.cpp texture/pvrt-dec.cpp texture/replacement.cpp
-    batch.cpp shaders.cpp)
+    shaders.cpp) # batch.cpp: patched vx_batch.cpp (0.2.0.56 macrotile replay)
 list(TRANSFORM VITOX_M6B_RENDERER_SOURCES PREPEND "${VITA3K}/vita3k/renderer/src/" OUTPUT_VARIABLE _m6b_rend_abs)
-add_library(vitox_m6b_renderer STATIC EXCLUDE_FROM_ALL ${_m6b_rend_abs}
+# Vitox 0.2.0.56 macrotile replay (see m7b6_context.cpp): after SetContext on a MACROTILE_SYNC render target, the scene's
+# commands (only draws and state changes, up to the scene end) are executed once per macrotile. Scene commands own no
+# memory, so executing one again is safe; the last pass runs through the normal loop, which also frees the commands.
+# texdiag 31 = off (upstream order).
+vitox_substitute(vita3k/renderer/src/batch.cpp vx_batch.cpp
+[=[static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
+]=]
+[=[} // namespace renderer
+extern int vitox_texdiag_mode; // Vitox DIAGNOSTIC mode (m9a6_texture_cache.cpp)
+namespace renderer {
+namespace vulkan {
+uint32_t vitox_macrotile_begin(renderer::Context *ctx);
+void vitox_macrotile_pass(renderer::Context *ctx, uint32_t pass);
+void vitox_macrotile_end(renderer::Context *ctx);
+} // namespace vulkan
+
+template <typename Handlers>
+static Command *vitox_macrotile_replay(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list,
+    Command *set_context, const Handlers &handlers) {
+    if (::vitox_texdiag_mode == 31)
+        return nullptr;
+    Command *end = nullptr;
+    for (Command *scan = set_context->next; scan; scan = scan->next) {
+        if (scan->opcode == CommandOpcode::SyncSurfaceData) {
+            end = scan;
+            break;
+        }
+        if (scan->opcode == CommandOpcode::SetState) {
+            CommandHelper peek(scan);
+            const GXMState gxm_state = peek.pop<GXMState>();
+            if (gxm_state == GXMState::VisibilityBuffer || gxm_state == GXMState::VisibilityIndex)
+                return nullptr;
+        } else if (scan->opcode != CommandOpcode::Draw) {
+            return nullptr;
+        }
+    }
+    if (!end)
+        return nullptr; // the scene does not end in this list
+    const uint32_t passes = vulkan::vitox_macrotile_begin(command_list.context);
+    if (passes < 2)
+        return nullptr;
+    for (uint32_t pass = 0; pass + 1 < passes; pass++) {
+        vulkan::vitox_macrotile_pass(command_list.context, pass);
+        for (Command *replayed = set_context->next; replayed != end; replayed = replayed->next) {
+            CommandHelper helper(replayed);
+            handlers.at(replayed->opcode)(state, mem, config, helper, features, command_list.context);
+        }
+    }
+    vulkan::vitox_macrotile_pass(command_list.context, passes - 1);
+    return end;
+}
+
+static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
+]=]
+[=[    Command *cmd = command_list.first;
+
+    // Take a batch, and execute it. Hope it's not too large
+    do {
+        if (cmd == nullptr) {
+            break;
+        }
+]=]
+[=[    Command *cmd = command_list.first;
+    Command *vitox_mt_end = nullptr; // Vitox 0.2.0.56: the command that ends a scene being replayed per macrotile
+
+    // Take a batch, and execute it. Hope it's not too large
+    do {
+        if (cmd == nullptr) {
+            break;
+        }
+        if (cmd == vitox_mt_end) {
+            vulkan::vitox_macrotile_end(command_list.context);
+            vitox_mt_end = nullptr;
+        }
+]=]
+[=[            handler->second(state, mem, config, helper, features, command_list.context);
+]=]
+[=[            handler->second(state, mem, config, helper, features, command_list.context);
+            if (cmd->opcode == CommandOpcode::SetContext && state.current_backend == Backend::Vulkan && command_list.context)
+                vitox_mt_end = vitox_macrotile_replay(state, features, mem, config, command_list, cmd, handlers);
+]=]
+[=[    } while (true);
+}
+
+static size_t process_batches_until_display(]=]
+[=[    } while (true);
+    if (vitox_mt_end)
+        vulkan::vitox_macrotile_end(command_list.context);
+}
+
+static size_t process_batches_until_display(]=])
+add_library(vitox_m6b_renderer STATIC EXCLUDE_FROM_ALL ${_m6b_rend_abs} "${CMAKE_BINARY_DIR}/vitox-patched/vx_batch.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_creation.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_renderer.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_scene.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_state_set.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_sync.cpp"
@@ -2643,7 +4466,11 @@ if (VITOX_M6B2_GXM)
 endif()
 if (VITOX_M6B2_VERSION)
     # same variables and values as vita3k/CMakeLists.txt with no git checkout information (its own fallback)
-    file(STRINGS "${VITA3K}/vita3k/CMakeLists.txt" _m6b2_ver REGEX "^set\\(VITA3K_(ORG_NAME|APP_NAME|APP_VER_HI|APP_VER_MID|APP_VER_LO) ")
+    set(_m6b2_src "${VITA3K}/vita3k/CMakeLists.txt") # upstream-sync: newer upstream keeps them in cmake/version.cmake
+    if (EXISTS "${VITA3K}/cmake/version.cmake")
+        set(_m6b2_src "${VITA3K}/cmake/version.cmake")
+    endif()
+    file(STRINGS "${_m6b2_src}" _m6b2_ver REGEX "^set\\(VITA3K_(ORG_NAME|APP_NAME|APP_VER_HI|APP_VER_MID|APP_VER_LO) ")
     foreach (l ${_m6b2_ver})
         string(REGEX REPLACE "^set\\((VITA3K_[A-Z_]+) \"?([^\")]*)\"?\\)$" "\\1;\\2" _kv "${l}")
         list(GET _kv 0 _k)
@@ -2695,6 +4522,8 @@ if (VITOX_M6B2_OVERLAY)
         list(APPEND _m6b2_srcs "${VITA3K}/vita3k/overlay/src/${s}.cpp")
     endforeach()
     list(APPEND _m6b2_srcs "${VITOX_M3}/sdl-shim/vitox_sdl_timer.cpp") # M6C: SDL_GetTicks only
+    # upstream-sync (late 2026): pause_overlay.cpp now calls the frontend's AppSessionController (never created in Vitox)
+    list(APPEND _m6b2_srcs "${VITOX_M3}/compat/vitox_app_session_stub.cpp")
     # 0.0.32.0 (user request): the trophy-unlocked banner, upstream's overlay; moved from the top-right corner to the
     # top-left (user choice: the Vitox statistics overlay owns the top-right), growing out of its top-left corner
     vitox_substitute(vita3k/overlay/src/trophy_notification.cpp trophy_notification.cpp
@@ -2761,6 +4590,38 @@ if (VITOX_M6B2_SHADER)
     # black, later stale ring garbage (colour drift). Copy whole vec4s only for complete groups, then the remaining
     # floats one component at a time.
     vitox_substitute(vita3k/shader/src/spirv_recompiler.cpp m9a10_spirv_recompiler.cpp
+[=[    if (translation_state.is_vulkan && !translation_state.is_maskupdate) {
+        if (features.use_mask_bit)
+            discard_masked_fragments(b, translation_state);]=]
+[=[    if (translation_state.is_vulkan && !translation_state.is_maskupdate) {
+        // Vitox 0.3.3.19: no GXM mask discard at the top of every fragment shader (as before upstream ea14eb2a). On Dozen it made
+        // some shaders with loops take tens of seconds to compile (Gravity Rush: whole scene and portraits missing while the
+        // async compiler crawled). texdiag 52 = upstream's mask discard.
+        if (features.use_mask_bit && ::vitox_texdiag_mode == 52)
+            discard_masked_fragments(b, translation_state);]=]
+[=[            } else if (vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR0 || vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR1) {]=]
+[=[            } else if ((vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR0 || vo == SCE_GXM_VERTEX_PROGRAM_OUTPUT_COLOR1) && ::vitox_texdiag_mode != 46) { // Vitox 0.3.3.5 DIAGNOSTIC: 46 = no COLOR0/1 clamp (c5f7c750)]=]
+[=[    spv_params.ins = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, pa_arr_type, "pa");
+    spv_params.uniforms = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, sa_arr_type, "sa");
+    spv_params.internals = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, i_arr_type, "internals");
+    spv_params.temps = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, temp_arr_type, "r");
+    spv_params.predicates = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, pred_arr_type, "p");
+    spv_params.indexes = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, index_arr_type, "idx");
+    spv_params.outs = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, o_arr_type, "outs");
+]=]
+[=[    // Vitox 0.2.0.47 (port of Vita3K+ 1a081a1c, nckstwrt): zero-initialised register banks. Reads of registers a shader never
+    // wrote returned undefined values (Uncharted: random speckles and rainbow noise on surfaces).
+    auto vitox_zeroed_bank = [&](spv::Id arr_type, const char *name) {
+        return b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, arr_type, name, b.makeNullConstant(arr_type));
+    };
+    spv_params.ins = vitox_zeroed_bank(pa_arr_type, "pa");
+    spv_params.uniforms = vitox_zeroed_bank(sa_arr_type, "sa");
+    spv_params.internals = vitox_zeroed_bank(i_arr_type, "internals");
+    spv_params.temps = vitox_zeroed_bank(temp_arr_type, "r");
+    spv_params.predicates = vitox_zeroed_bank(pred_arr_type, "p");
+    spv_params.indexes = vitox_zeroed_bank(index_arr_type, "idx");
+    spv_params.outs = vitox_zeroed_bank(o_arr_type, "outs");
+]=]
 [=[                const uint32_t reg_block_size_in_f32v = std::min<uint32_t>(buffer.reg_block_size + 3, REG_SA_COUNT) / 4;
                 const auto spv_buffer = utils::create_access_chain(b, spv::StorageClassStorageBuffer, spv_params.buffer_container,
                     { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
@@ -2788,15 +4649,374 @@ if (VITOX_M6B2_SHADER)
                     { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
                 copy_uniform_block_to_register(b, spv_params.uniforms, spv_buffer, ite_copy, buffer.reg_start_offset, reg_block_size_in_f32v);
 #endif
+]=]
+[=[#include <shader/usse_translator_entry.h>
+]=]
+[=[#include <shader/usse_translator_entry.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC (texdiag 29)
+thread_local std::uint32_t vitox_frag_input_pa_regs = 0; // Vitox 0.3.3.2 (Vita3K+ 1d4d85e7): pa registers filled by the input setup
+]=]
+[=[    static constexpr std::uint32_t TEXCOORD_BASE_LOCATION = 4;
+]=]
+[=[    ::vitox_frag_input_pa_regs = pa_offset; // Vitox 0.3.3.2 (Vita3K+ 1d4d85e7)
+
+    static constexpr std::uint32_t TEXCOORD_BASE_LOCATION = 4;
+]=]
+[=[        spv_params.use_surface_lod = true;]=]
+[=[        spv_params.use_surface_lod = ::vitox_texdiag_mode != 29; // Vitox 0.3.2.9 DIAGNOSTIC: 29 = surfaces sampled as before upstream 3cff09f9]=]
+[=[                pa_dtype = DataType::C10;]=]
+[=[                pa_dtype = ::vitox_texdiag_mode == 24 ? DataType::UINT8 : DataType::C10; // Vitox 0.3.2.9 DIAGNOSTIC: 24 = before upstream 815b672d]=])
+# Vitox 0.2.0.33 (port of Vita3K+ 01f6dc6e, nckstwrt): the USSE complex unit exp/log are base 2, not base e (lighting
+# pow() = exp(log(x)*y) came out wrong: Killzone grey pillars rendered saturated red). All games: shader cache tag vx165.
+vitox_substitute(vita3k/shader/src/translator/alu.cpp vx_alu.cpp
+[=[            result = m_b.createBinOp(op, type_f32, first, second);
+]=]
+[=[            result = m_b.createBinOp(op, type_f32, first, second);
+            result = postprocess_dot_result_for_store(m_b, result, write_mask_dest); // Vitox 0.2.0.33 (Vita3K+)
+]=]
+[=[            result = m_b.createBinOp(op, type_f32, source, source);
+]=]
+[=[            result = m_b.createBinOp(op, type_f32, source, source);
+            result = postprocess_dot_result_for_store(m_b, result, write_mask_dest); // Vitox 0.2.0.33 (Vita3K+)
+]=]
+[=[using namespace shader;
+]=]
+[=[using namespace shader;
+extern int vitox_texdiag_mode; // Vitox 0.3.3.5 DIAGNOSTIC (texdiag 44/45)
+]=]
+[=[std_builtins, GLSLstd450Log2, { result });]=]
+[=[std_builtins, ::vitox_texdiag_mode == 44 ? GLSLstd450Log : GLSLstd450Log2, { result }); // Vitox 0.3.3.5 DIAGNOSTIC: 44 = base-e exp/log (before upstream c23da146)]=]
+[=[std_builtins, GLSLstd450Exp2, { result });]=]
+[=[std_builtins, ::vitox_texdiag_mode == 44 ? GLSLstd450Exp : GLSLstd450Exp2, { result });]=]
+[=[std_builtins, GLSLstd450Exp2, { source });]=]
+[=[std_builtins, ::vitox_texdiag_mode == 44 ? GLSLstd450Exp : GLSLstd450Exp2, { source });]=]
+[=[std_builtins, GLSLstd450Log2, { source });]=]
+[=[std_builtins, ::vitox_texdiag_mode == 44 ? GLSLstd450Log : GLSLstd450Log2, { source });]=]
+[=[        if (m_b.getNumComponents(result) == 1)
+            result = postprocess_dot_result_for_store]=]
+[=[        if (m_b.getNumComponents(result) == 1 && ::vitox_texdiag_mode != 45) // Vitox 0.3.3.5 DIAGNOSTIC: 45 = no scalar VDUAL replicate (c23da146)
+            result = postprocess_dot_result_for_store]=])
+    # ---- Vitox 0.3.3.2: Vita3K-Plus shader ports (nckstwrt/Vita3K-Plus, GPLv2). texdiag 41 turns all of them off
+    # (translation-time switch; the launcher gives that session its own shader cache). Shader cache tag vx169.
+    #  - 105331d9: f16 packs saturate to +-65504 instead of overflowing to Inf (MotoGP 14 black bike)
+    #  - 9ed7effa: an unconditional branch the analyzer follows no longer loses the code after it (shadowed node)
+    #  - 97c8e91f: IMAD16 computes both 16-bit lanes (Ratchet & Clank vertices)
+    #  - 8b051123: the !p2 vector predicate (was "report this to devs" + run unconditionally)
+    #  - 6fc25451/4dbb1c3a/1d4d85e7/ca3ad408: VPCK into packed integer slots zero-fills the slot's never-written lanes
+    #    (old register contents leaked into later 32-bit reads; Killzone/LBP)
+    vitox_substitute(vita3k/shader/src/usse_utilities.cpp vx_usse_utilities.cpp
+[=[#include <shader/spirv_recompiler.h>
+]=]
+[=[#include <shader/spirv_recompiler.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.3.2 (texdiag 41 = Vita3K-Plus shader ports off)
+]=]
+[=[    spv::Id extracted = f16_pack_func->getParamId(0);
+]=]
+[=[    spv::Id extracted = f16_pack_func->getParamId(0);
+
+    // Vitox 0.3.3.21: Vita3K+ 105331d9 (saturate instead of overflowing to Inf) is OFF by default. The clamp breaks the
+    // fp16 round-trip fold in Vitox's Dozen, so the remaining packs are lowered to integer ops and nir_to_dxil's optimizer
+    // never finishes (Gravity Rush lighting shaders: scene and portraits missing). texdiag 53 = saturate on.
+    if (::vitox_texdiag_mode == 53) {
+        const spv::Id half_max = b.makeFloatConstant(65504.0f);
+        const spv::Id half_min = b.makeFloatConstant(-65504.0f);
+        const spv::Id saturated = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450FClamp,
+            { extracted, b.makeCompositeConstant(type_f32_v2, { half_min, half_min }), b.makeCompositeConstant(type_f32_v2, { half_max, half_max }) });
+        const spv::Id is_nan = b.createUnaryOp(spv::OpIsNan, b.makeVectorType(b.makeBoolType(), 2), extracted);
+        extracted = b.createTriOp(spv::OpSelect, type_f32_v2, is_nan, extracted, saturated);
+    }
 ]=])
-    set(_m6b2_shader_rel translator/alu translator/ialu translator/branch_cond translator/data translator/special translator/illegal
-        translator/texture translator/utils usse_disasm usse_program_analyzer usse_decode_helpers usse_translator_entry
-        usse_utilities) # gxp_parser: patched m9a10_gxp_parser.cpp; spirv_recompiler: patched m9a10_spirv_recompiler.cpp (0.0.24.164)
+    vitox_substitute(vita3k/shader/src/usse_program_analyzer.cpp vx_usse_program_analyzer.cpp
+[=[#include <gxm/types.h>
+]=]
+[=[#include <gxm/types.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.3.2 (texdiag 41 = Vita3K-Plus shader ports off)
+]=]
+[=[                        // Execution changed direction, follow it
+                        current_code->size = baddr - current_code->offset;
+                        request.block_node->add_children(current_code_inst);
+
+                        baddr = branch_from_result->second.dest - 1;
+
+                        std::unique_ptr<USSEBaseNode> current_code_inst = std::make_unique<USSECodeNode>(request.block_node);
+                        USSECodeNode *current_code = reinterpret_cast<USSECodeNode *>(current_code_inst.get());
+
+                        current_code->offset = baddr;
+                    } else {]=]
+[=[                        // Execution changed direction, follow it
+                        current_code->size = baddr - current_code->offset;
+                        request.block_node->add_children(current_code_inst);
+
+                        if (::vitox_texdiag_mode != 41) { // Vitox 0.3.3.2 (Vita3K+ 9ed7effa): keep the code after the jump (the node was a shadowed local)
+                            const std::uint32_t follow_dest = branch_from_result->second.dest;
+                            if (follow_dest > request.end_offset) {
+                                current_code_inst = nullptr;
+                                break;
+                            }
+                            baddr = follow_dest - 1;
+                            current_code_inst = std::make_unique<USSECodeNode>(request.block_node);
+                            current_code = reinterpret_cast<USSECodeNode *>(current_code_inst.get());
+                            current_code->offset = follow_dest;
+                        } else {
+                        baddr = branch_from_result->second.dest - 1;
+
+                        std::unique_ptr<USSEBaseNode> current_code_inst = std::make_unique<USSECodeNode>(request.block_node);
+                        USSECodeNode *current_code = reinterpret_cast<USSECodeNode *>(current_code_inst.get());
+
+                        current_code->offset = baddr;
+                        }
+                    } else {]=])
+    vitox_substitute(vita3k/shader/src/translator/ialu.cpp vx_ialu.cpp
+[=[    inst.opr.src0.swizzle = SWIZZLE_CHANNEL_4_DEFAULT;
+    spv::Id source0 = load(inst.opr.src0, 0b1, src0_repeat_offset);
+    spv::Id source1 = load(inst.opr.src1, mask_src1, src1_repeat_offset);
+    spv::Id source2 = load(inst.opr.src2, mask_src2, src2_repeat_offset);
+
+    spv::Id source0_type = m_b.getTypeId(source0);
+
+    auto mul_result = m_b.createBinOp(spv::OpIMul, source0_type, source0, source1);
+    auto add_result = m_b.createBinOp(spv::OpIAdd, source0_type, mul_result, source2);
+
+    if (add_result != spv::NoResult) {
+        store(inst.opr.dest, add_result, 0b1, dest_repeat_offset);
+    }
+]=]
+[=[    inst.opr.src0.swizzle = SWIZZLE_CHANNEL_4_DEFAULT;
+    if (::vitox_texdiag_mode != 41) { // Vitox 0.3.3.2 (Vita3K+ 97c8e91f): IMAD16 works on both 16-bit lanes
+        const auto lane_source = [&](const Operand &op, const std::uint8_t low_mask, const int repeat_offset, const int lane) -> spv::Id {
+            if (lane == 1 && op.bank == RegisterBank::IMMEDIATE)
+                return is_signed_integer_data_type(op.type) ? m_b.makeIntConstant(0) : m_b.makeUintConstant(0);
+            const int lane_shift = (get_data_type_size(op.type) == 1) ? 2 : 1;
+            return load(op, static_cast<std::uint8_t>(low_mask << (lane_shift * lane)), repeat_offset);
+        };
+        const int lane_count = (inst.opr.dest.bank == RegisterBank::INDEX || inst.opr.dest.bank == RegisterBank::FPINTERNAL) ? 1 : 2;
+        std::vector<spv::Id> lanes;
+        for (int lane = 0; lane < lane_count; lane++) {
+            const spv::Id lsource0 = lane_source(inst.opr.src0, 0b1, src0_repeat_offset, lane);
+            const spv::Id lsource1 = lane_source(inst.opr.src1, mask_src1, src1_repeat_offset, lane);
+            const spv::Id lsource2 = lane_source(inst.opr.src2, mask_src2, src2_repeat_offset, lane);
+            const spv::Id lsource0_type = m_b.getTypeId(lsource0);
+            const spv::Id lmul = m_b.createBinOp(spv::OpIMul, lsource0_type, lsource0, lsource1);
+            lanes.push_back(m_b.createBinOp(spv::OpIAdd, lsource0_type, lmul, lsource2));
+        }
+        if (lanes.size() == 1)
+            store(inst.opr.dest, lanes[0], 0b1, dest_repeat_offset);
+        else
+            store(inst.opr.dest, m_b.createCompositeConstruct(m_b.makeVectorType(m_b.getTypeId(lanes[0]), 2), lanes), 0b11, dest_repeat_offset);
+    } else {
+    spv::Id source0 = load(inst.opr.src0, 0b1, src0_repeat_offset);
+    spv::Id source1 = load(inst.opr.src1, mask_src1, src1_repeat_offset);
+    spv::Id source2 = load(inst.opr.src2, mask_src2, src2_repeat_offset);
+
+    spv::Id source0_type = m_b.getTypeId(source0);
+
+    auto mul_result = m_b.createBinOp(spv::OpIMul, source0_type, source0, source1);
+    auto add_result = m_b.createBinOp(spv::OpIAdd, source0_type, mul_result, source2);
+
+    if (add_result != spv::NoResult) {
+        store(inst.opr.dest, add_result, 0b1, dest_repeat_offset);
+    }
+    }
+]=])
+    vitox_substitute(vita3k/shader/include/shader/usse_types.h include/shader/usse_types.h
+[=[    NEGP0,
+    NEGP1,
+    PN
+};
+]=]
+[=[    NEGP0,
+    NEGP1,
+    PN,
+    NEGP2 // Vitox 0.3.3.2 (Vita3K+ 8b051123): appended so the existing values keep their numbers
+};
+]=]
+[=[    case ExtVecPredicate::NEGP2:
+        // TODO
+        assert(false);
+        LOG_CRITICAL("ExtVecPredicate::NEGP2 case hit, report this to devs.");
+        [[fallthrough]];]=]
+[=[    case ExtVecPredicate::NEGP2:
+        return ExtPredicate::NEGP2; // Vitox 0.3.3.2 (Vita3K+ 8b051123)]=])
+    vitox_substitute(vita3k/shader/src/usse_disasm.cpp vx_usse_disasm.cpp
+[=[    case ExtPredicate::PN: return "pN ";]=]
+[=[    case ExtPredicate::PN: return "pN ";
+    case ExtPredicate::NEGP2: return "!p2 "; // Vitox 0.3.3.2]=])
+    vitox_substitute(vita3k/shader/src/usse_translator_entry.cpp vx_usse_translator_entry.cpp
+[=[#include <shader/usse_translator_entry.h>
+]=]
+[=[#include <shader/usse_translator_entry.h>
+extern int vitox_texdiag_mode; // Vitox 0.3.3.2 (texdiag 41 = Vita3K-Plus shader ports off)
+extern thread_local std::uint32_t vitox_frag_input_pa_regs; // Vitox 0.3.3.2 (set by create_fragment_inputs)
+]=]
+[=[    } else if (predicator >= ExtPredicate::NEGP0 && predicator <= ExtPredicate::NEGP1) {
+        pred_opr.num = static_cast<int>(predicator) - static_cast<int>(ExtPredicate::NEGP0);
+        do_neg = !do_neg;
+    }]=]
+[=[    } else if (predicator >= ExtPredicate::NEGP0 && predicator <= ExtPredicate::NEGP1) {
+        pred_opr.num = static_cast<int>(predicator) - static_cast<int>(ExtPredicate::NEGP0);
+        do_neg = !do_neg;
+    } else if (predicator == ExtPredicate::NEGP2) { // Vitox 0.3.3.2 (Vita3K+ 8b051123)
+        pred_opr.num = 2;
+        do_neg = !do_neg;
+    }]=]
+[=[    usse::USSERecompiler recomp(b, program, features, parameters, utils, end_hook_func, queries, render_info_id);
+]=]
+[=[    usse::USSERecompiler recomp(b, program, features, parameters, utils, end_hook_func, queries, render_info_id);
+    recomp.visitor.vitox_seed_entry_populated_pa(::vitox_frag_input_pa_regs); // Vitox 0.3.3.2 (Vita3K+ 1d4d85e7): iterated inputs hold real data
+    ::vitox_frag_input_pa_regs = 0;
+]=])
+    vitox_substitute(vita3k/shader/src/translator/texture.cpp vx_texture.cpp
+[=[    Imm7 src2_n) {
+    // Decode src0
+    Instruction inst;
+    inst.opr.src0 = decode_src0(inst.opr.src0, src0_n, src0_bank, src0_ext, true, 8, m_second_program);]=]
+[=[    Imm7 src2_n) {
+    // Vitox 0.3.3.2 (Vita3K+ ca3ad408): a sampled texture leaves real data in its destination, a later partial VPCK keeps it
+    struct VitoxSampleStoreScope {
+        bool &flag;
+        explicit VitoxSampleStoreScope(bool &f)
+            : flag(f) { flag = true; }
+        ~VitoxSampleStoreScope() { flag = false; }
+    } vitox_sample_store_scope(m_store_from_texture_sample);
+
+    // Decode src0
+    Instruction inst;
+    inst.opr.src0 = decode_src0(inst.opr.src0, src0_n, src0_bank, src0_ext, true, 8, m_second_program);]=])
+    vitox_substitute(vita3k/shader/src/translator/utils.cpp vx_utils.cpp
+[=[void USSETranslatorVisitor::store(Operand dest, spv::Id source, std::uint8_t dest_mask, int shift_offset) {
+    utils::store(]=]
+[=[void USSETranslatorVisitor::store(Operand dest, spv::Id source, std::uint8_t dest_mask, int shift_offset) {
+    if (!m_store_from_vpck) { // Vitox 0.3.3.2 (Vita3K+ VPCK ports): bytes of each register word that hold real data
+        const int type_size = static_cast<int>(get_data_type_size(dest.type));
+        for (int i = 0; i < 4; i++) {
+            if (!(dest_mask & (1 << i)))
+                continue;
+            const uint32_t byte_off = i * type_size;
+            const uint32_t word = (dest.num + shift_offset + byte_off / 4) & 0xFFFFFF;
+            const uint32_t key = (static_cast<uint32_t>(dest.bank) << 24) | word;
+            if (m_store_from_texture_sample || is_integer_data_type(dest.type)) {
+                const std::uint8_t lane_bytes = static_cast<std::uint8_t>(((type_size >= 4) ? 0xFu : ((1u << type_size) - 1)) << (byte_off % 4));
+                m_vpck_written_bytes[key] |= lane_bytes;
+            } else {
+                m_vpck_written_bytes.erase(key);
+            }
+        }
+    }
+    utils::store(]=])
+    vitox_substitute(vita3k/shader/src/translator/data.cpp vx_data.cpp
+[=[        source = utils::convert_to_int(m_b, m_util_funcs, source, inst.opr.dest.type, scale);
+    }
+
+    store(inst.opr.dest, source, dest_mask, dest_repeat_offset);
+]=]
+[=[        source = utils::convert_to_int(m_b, m_util_funcs, source, inst.opr.dest.type, scale);
+    }
+
+    // Vitox 0.3.3.2 (Vita3K+ 6fc25451/4dbb1c3a/1d4d85e7): VPCK into a packed integer slot zero-fills the slot's lanes
+    // nothing has written yet, like the hardware (old register contents leaked into later 32-bit reads, e.g. IMAD)
+    Imm4 vitox_store_mask = dest_mask;
+    const int vitox_type_size = static_cast<int>(get_data_type_size(inst.opr.dest.type));
+    const uint32_t vitox_base_reg = (inst.opr.dest.num + dest_repeat_offset) & 0xFFFFFF;
+    const auto vitox_byte_key = [&](uint32_t word) {
+        return (static_cast<uint32_t>(inst.opr.dest.bank) << 24) | (word & 0xFFFFFF);
+    };
+    if (::vitox_texdiag_mode != 41 && is_integer_data_type(inst.opr.dest.type) && vitox_type_size < 4) {
+        const auto bytes_written = [&](uint32_t word) -> std::uint8_t {
+            const auto ite = m_vpck_written_bytes.find(vitox_byte_key(word));
+            return (ite == m_vpck_written_bytes.end()) ? 0 : ite->second;
+        };
+        const int pack = (vitox_type_size == 1) ? 4 : 2;
+        Imm4 expanded = 0;
+        for (int s = 0; s < 4; s += pack) {
+            const Imm4 slot_bits = ((1 << pack) - 1) << s;
+            if (dest_mask & slot_bits)
+                expanded |= slot_bits;
+        }
+        Imm4 zero_lanes = 0;
+        for (int i = 0; i < 4; i++) {
+            if (!(expanded & (1 << i)) || (dest_mask & (1 << i)))
+                continue;
+            const uint32_t byte_off = i * vitox_type_size;
+            const std::uint8_t lane_bytes = static_cast<std::uint8_t>(((1u << vitox_type_size) - 1) << (byte_off % 4));
+            if ((bytes_written(vitox_base_reg + byte_off / 4) & lane_bytes) == 0)
+                zero_lanes |= static_cast<Imm4>(1 << i);
+        }
+        const Imm4 target_mask = dest_mask | zero_lanes;
+        if (zero_lanes != 0) {
+            const spv::Id comp_type = m_b.isScalar(source) ? m_b.getTypeId(source) : m_b.getContainedTypeId(m_b.getTypeId(source));
+            const spv::Id zero_val = m_b.isUintType(comp_type) ? m_b.makeUintConstant(0) : m_b.makeIntConstant(0);
+            std::vector<spv::Id> comps;
+            int src_idx = 0;
+            for (int i = 0; i < 4; i++) {
+                if (!(target_mask & (1 << i)))
+                    continue;
+                if (dest_mask & (1 << i)) {
+                    if (m_b.getNumComponents(source) == 1)
+                        comps.push_back(source);
+                    else
+                        comps.push_back(m_b.createCompositeExtract(source, comp_type, src_idx));
+                    src_idx++;
+                } else {
+                    comps.push_back(zero_val);
+                }
+            }
+            if (comps.size() == 1)
+                source = comps[0];
+            else
+                source = m_b.createCompositeConstruct(utils::make_vector_or_scalar_type(m_b, comp_type, static_cast<int>(comps.size())), comps);
+            vitox_store_mask = target_mask;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!(vitox_store_mask & (1 << i)))
+            continue;
+        const uint32_t byte_off = i * vitox_type_size;
+        const std::uint8_t lane_bytes = static_cast<std::uint8_t>(((vitox_type_size >= 4) ? 0xFu : ((1u << vitox_type_size) - 1)) << (byte_off % 4));
+        m_vpck_written_bytes[vitox_byte_key(vitox_base_reg + byte_off / 4)] |= lane_bytes;
+    }
+    m_store_from_vpck = true;
+    store(inst.opr.dest, source, vitox_store_mask, dest_repeat_offset);
+    m_store_from_vpck = false;
+]=])
+    set(_m6b2_shader_rel translator/branch_cond translator/special translator/illegal usse_decode_helpers) # Vitox 0.3.3.2: the others are patched (vx_*.cpp)
+    # gxp_parser: patched m9a10_gxp_parser.cpp; spirv_recompiler: patched m9a10_spirv_recompiler.cpp (0.0.24.164)
     list(TRANSFORM _m6b2_shader_rel PREPEND "${VITA3K}/vita3k/shader/src/" OUTPUT_VARIABLE _m6b2_shader)
     list(TRANSFORM _m6b2_shader APPEND ".cpp")
-    add_library(vitox_m6b2_shader STATIC EXCLUDE_FROM_ALL ${_m6b2_shader} "${CMAKE_BINARY_DIR}/vitox-patched/m9a10_gxp_parser.cpp"
-        "${CMAKE_BINARY_DIR}/vitox-patched/m9a10_spirv_recompiler.cpp")
+    add_library(vitox_m6b2_shader STATIC EXCLUDE_FROM_ALL ${_m6b2_shader} "${CMAKE_BINARY_DIR}/vitox-patched/vx_alu.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/m9a10_gxp_parser.cpp"
+        "${CMAKE_BINARY_DIR}/vitox-patched/m9a10_spirv_recompiler.cpp"
+        "${CMAKE_BINARY_DIR}/vitox-patched/vx_ialu.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vx_data.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vx_texture.cpp"
+        "${CMAKE_BINARY_DIR}/vitox-patched/vx_utils.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vx_usse_disasm.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vx_usse_program_analyzer.cpp"
+        "${CMAKE_BINARY_DIR}/vitox-patched/vx_usse_translator_entry.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vx_usse_utilities.cpp")
     vitox_m5a_flags(vitox_m6b2_shader)
+    # Vitox 0.3.2.9 DIAGNOSTIC: texdiag 33 = the EXTERNAL repeat-mode register advance before upstream 6f8e4e23 (own shader cache)
+    vitox_substitute(vita3k/shader/include/shader/usse_translator.h include/shader/usse_translator.h
+[=[#pragma once
+]=]
+[=[#pragma once
+extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC (texdiag 33)
+]=]
+[=[        if (repeat_mode == RepeatMode::EXTERNAL) {
+            if (bank == RegisterBank::FPINTERNAL) {
+                return repeat_index;]=]
+[=[        if (repeat_mode == RepeatMode::EXTERNAL) {
+            if (bank == RegisterBank::FPINTERNAL) {
+                return ::vitox_texdiag_mode == 33 ? 0 : repeat_index; // Vitox 0.3.2.9 DIAGNOSTIC: 33 = before 6f8e4e23]=]
+[=[    spv::Id do_alu_op(Instruction &inst, const Imm4 source_mask, const Imm4 possible_dest_mask);
+]=]
+[=[    spv::Id do_alu_op(Instruction &inst, const Imm4 source_mask, const Imm4 possible_dest_mask);
+
+    // Vitox 0.3.3.2 (Vita3K+ VPCK ports): per 32-bit register word (bank << 24 | word), the bytes holding real data
+    std::map<uint32_t, std::uint8_t> m_vpck_written_bytes;
+    bool m_store_from_vpck{ false };
+    bool m_store_from_texture_sample{ false };
+
+public:
+    void vitox_seed_entry_populated_pa(std::uint32_t reg_count) {
+        for (std::uint32_t r = 0; r < reg_count; r++)
+            m_vpck_written_bytes[(static_cast<std::uint32_t>(RegisterBank::PRIMATTR) << 24) | (r & 0xFFFFFF)] = 0xF;
+    }
+]=])
+    target_include_directories(vitox_m6b2_shader BEFORE PRIVATE "${CMAKE_BINARY_DIR}/vitox-patched/include")
     target_include_directories(vitox_m6b2_shader PRIVATE "${VITA3K}/vita3k/shader/include" "${VITA3K}/vita3k/features/include")
     target_link_libraries(vitox_m6b2_shader PRIVATE SPIRV spirv-cross-glsl)
 endif()
@@ -2858,23 +5078,28 @@ vitox_substitute(vita3k/display/src/display.cpp m7a_display.cpp
 #ifdef VITOX_UWP
 #include <vitox_vblank_input_disabled.h> // Vitox shim (M7A)
 #endif
-]=]
-[=[            touch_vsync_update(emuenv);
-            refresh_motion(emuenv.motion, emuenv.ctrl);]=]
-[=[#ifdef VITOX_UWP // Vitox M7A: input runtime (SDL sensor) not part of this milestone - skipped, counted
-            // 0.0.24.55 (M9A.6): upstream's touch_vsync_update runs again - the virtual touch cursor feeds its
-            // mouse-as-touch fields (it only reads TouchState; no SDL calls)
-            touch_vsync_update(emuenv);
-            vitox_vblank_input_skipped(VITOX_VBLANK_MOTION);
-#else
-            touch_vsync_update(emuenv);
-            refresh_motion(emuenv.motion, emuenv.ctrl);
-#endif]=])
+]=])
+# upstream-sync: upstream's vblank thread runs touch_vsync_update + refresh_motion itself (Vitox's patch is upstream now)
 # M9A.10 (0.0.24.111): after a precomputed draw, sceGxmDraw sent its uniform buffers BEFORE switching the render
 # context back to the context's programs, so (memory mapping off) the uniform_buffer commands were laid out with the
 # precomputed program's offsets/sizes and the draw read garbage uniforms (Gravity Rush: flickering stretched geometry).
 # The program re-set now comes first; with memory mapping on the order does not matter, so upstream behaviour is kept.
 vitox_substitute(vita3k/modules/SceGxm/SceGxm.cpp m9a10_SceGxm.cpp
+[=[        if (old_sync != new_sync) {
+            if (renderer::wishlist(new_sync, display_callback->new_sync_timestamp) == renderer::SyncWaitResult::Shutdown) {
+                return;
+            }
+        }
+]=]
+[=[        extern int vitox_texdiag_mode; // Vitox 0.2.0.44 PERF mode 26: flip without waiting for the new frame's rendering
+        // (the render thread is in order, so the frame is complete when it is presented); saves the render latency per frame
+        extern bool vitox_fps60_mode; // Vitox 0.2.0.46: the 60 FPS mode flips early too
+        if (old_sync != new_sync && vitox_texdiag_mode != 26 && vitox_texdiag_mode != 27 && !vitox_fps60_mode) {
+            if (renderer::wishlist(new_sync, display_callback->new_sync_timestamp) == renderer::SyncWaitResult::Shutdown) {
+                return;
+            }
+        }
+]=]
 [=[    gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, vertex_program_gxp, context->state.vertex_uniform_buffers, gxm_vertex_program.renderer_data->uniform_buffer_sizes,
         emuenv.mem);
     gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, fragment_program_gxp, context->state.fragment_uniform_buffers, gxm_fragment_program.renderer_data->uniform_buffer_sizes,
@@ -2904,11 +5129,44 @@ vitox_substitute(vita3k/modules/SceGxm/SceGxm.cpp m9a10_SceGxm.cpp
     gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, fragment_program_gxp, context->state.fragment_uniform_buffers, gxm_fragment_program.renderer_data->uniform_buffer_sizes,
         emuenv.mem);
 ]=]
-)
+[=[        emuenv.gxm.last_immediate_context = immediate_context->second;
+
+    context->state.active = false;
+    return 0;
+}
+
+EXPORT(int, sceGxmExecuteCommandList]=]
+[=[        emuenv.gxm.last_immediate_context = immediate_context->second;
+
+    {
+        extern int vitox_texdiag_mode; // Vitox 0.2.0.11 DIAGNOSTIC (m9a6_texture_cache.cpp)
+        if (vitox_texdiag_mode == 7) // synchronous rendering: wait until the render thread has processed this scene
+            renderer::finish(*emuenv.renderer, context->renderer.get());
+    }
+    context->state.active = false;
+    return 0;
+}
+
+EXPORT(int, sceGxmExecuteCommandList]=]
+[=[    FragmentProgramCache::const_iterator cached = shaderPatcher->fragment_program_cache.find(key);
+    if (cached != shaderPatcher->fragment_program_cache.end()) {]=]
+[=[    FragmentProgramCache::const_iterator cached = shaderPatcher->fragment_program_cache.find(key);
+    extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC: 39 = never reuse a cached fragment program (upstream 4c4edc37 key)
+    if (vitox_texdiag_mode == 39 && cached != shaderPatcher->fragment_program_cache.end()) {
+        static bool vitox_logged = false;
+        if (!vitox_logged) {
+            vitox_logged = true;
+            LOG_INFO("Vitox texdiag 39: fragment program cache hit ignored (a new program is created)");
+        }
+        cached = shaderPatcher->fragment_program_cache.end();
+    }
+    if (cached != shaderPatcher->fragment_program_cache.end()) {]=])
 add_library(vitox_m7a_gxm STATIC EXCLUDE_FROM_ALL
     "${CMAKE_BINARY_DIR}/vitox-patched/m9a10_SceGxm.cpp" "${VITA3K}/vita3k/modules/SceDisplay/SceDisplay.cpp"
     "${VITA3K}/vita3k/modules/SceDriverUser/SceDisplayUser.cpp" "${VITA3K}/vita3k/util/src/float_to_half.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/m7a_display.cpp" "${VITOX_M3}/compat/vitox_vblank_input_disabled.cpp"
+    # upstream-sync (late 2026): the vblank thread re-applies cheat codes (vita3k/cheat)
+    "${VITA3K}/vita3k/cheat/src/cheat.cpp" "${VITA3K}/vita3k/cheat/src/parser.cpp" "${VITA3K}/vita3k/cheat/src/search.cpp"
     "${VITA3K}/external/xxHash/xxhash.c" "${VITA3K}/external/xxHash/xxh_x86dispatch.c")
 vitox_m5a_flags(vitox_m7a_gxm)
 target_include_directories(vitox_m7a_gxm PRIVATE "${VITOX_M3}/compat" "${VITA3K}/vita3k/modules" "${VITA3K}/vita3k/modules/SceGxm" "${VITA3K}/external/xxHash")
@@ -3004,14 +5262,18 @@ target_link_libraries(vitox_m8c_firmware PRIVATE miniz vitox_hle)
 # psvpfstools (psvpfsparser + libzRIF + libb64 + its bundled zlib) UNCHANGED, except: OpenSSLCryptoOperations.cpp and
 # CryptoOperationsFactory.cpp are replaced by compat/vitox_pfs_crypto_bcrypt.cpp (the same ICryptoOperations over BCrypt;
 # OpenSSL is not available for WindowsStore). zlib's gz* file layer is not built (unused). The app links vitox_pfs.lib.
-set(_pfs "${VITA3K}/external/psvpfstools")
+set(VITOX_PSVPFS_VITA3K "${VITA3K}" CACHE PATH "Vita3K tree whose external/psvpfstools is built (upstream-sync: can stay on the older one)")
+set(_pfs "${VITOX_PSVPFS_VITA3K}/external/psvpfstools")
 set(_pfs_p "${_pfs}/psvpfsparser")
 # Guarded substitution (the U3 rule): std::filesystem::relative() calls weakly_canonical, which opens the ancestors of
 # the path (D:\, D:\DevelopmentFiles) and fails with "Access is denied" inside the app container. The source path comes
 # from iterating source_root itself, so the lexical relative path is the same.
+set(_vx_v3k_saved "${VITA3K}")
+set(VITA3K "${VITOX_PSVPFS_VITA3K}")
 vitox_substitute(external/psvpfstools/psvpfsparser/Utils.cpp pfs_Utils.cpp
 [=[   psvpfs::path dest_path = dest_root / psvpfs::relative(source_path, source_root);]=]
 [=[   psvpfs::path dest_path = dest_root / source_path.lexically_relative(source_root); // Vitox shim (U3: no weakly_canonical)]=])
+set(VITA3K "${_vx_v3k_saved}")
 add_library(vitox_pfs STATIC EXCLUDE_FROM_ALL
     "${_pfs_p}/FilesDbParser.cpp" "${_pfs_p}/HashTree.cpp" "${_pfs_p}/NodeIcvCalculator.cpp" "${_pfs_p}/PfsCryptEngine.cpp"
     "${_pfs_p}/PfsCryptEngineBase.cpp" "${_pfs_p}/PfsCryptEngineSelectors.cpp" "${_pfs_p}/PfsKeyGenerator.cpp" "${_pfs_p}/PfsKeys.cpp"

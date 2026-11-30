@@ -133,6 +133,10 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
 // A running session keeps the multiplier it started with (upstream: restart-required setting). Values are snapped to
 // 0.5 steps and clamped to [1, 8].
 extern "C" void vitox_launcher_set_resolution_multiplier(float multiplier);
+// 0.2.0.46: per-game "Frame Rate: 60 FPS" (Vita3K FPS hack + precise short delays + flip without waiting for the render)
+extern "C" void vitox_launcher_set_frame_rate_60(int on);
+// 0.3.2.4 option 3 (experimental): copy rendered surfaces back to guest memory after each scene (vitox-games.txt gpu_readback=on)
+extern "C" void vitox_launcher_set_gpu_readback(int on);
 extern "C" float vitox_launcher_resolution_multiplier();
 // 0.0.28.3: launcher Settings > Shader Compilation (both default on, applied at the next game start).
 // async: Vita3K's async-pipeline-compilation. A library session uses this value alone; a direct (harness) run also honours

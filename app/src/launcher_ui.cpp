@@ -12,6 +12,9 @@
 #include "game_config.h"     // 0.0.30.0: the game menu (Menu on a library card)
 #include "steamgriddb.h"
 #include "firmware_setup.h" // 0.0.33.0: first-run firmware setup
+#include "launcher_sound.h" // 0.2.0.74: UI sounds
+#include "ui_theme.h"       // 0.3.0.11: Konami-code orange theme
+#include "ds4_bridge.h"     // 0.3.1.0: Settings > DS4 Bridge
 
 #include <vitox_host_input.h>
 #include <vitox_host_text.h>
@@ -52,6 +55,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f) {
+    rgb = theme::rgb(rgb); // 0.3.0.11: Konami-code orange theme (no-op unless entered this run)
     return D2D1::ColorF(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, a);
 }
 
@@ -69,7 +73,7 @@ struct BgConstants {
     float screen[2], time, k;
     float parallax[2], glow, hue;
     float card[4];
-    float radius, fade, pad[2];
+    float radius, fade, orange, pad; // 0.3.0.11: orange = Konami-code theme flag
 };
 static_assert(sizeof(BgConstants) % 16 == 0, "cbuffer size");
 
@@ -224,12 +228,13 @@ struct LauncherUi::Impl {
     VitoxPadReading pad{}; // this frame's raw reading (the Input page draws it)
 
     // ---- 0.0.26.0 settings pages ----
-    enum class Page { Menu, Input, Artwork, Browser, Graphics, Stats, Shaders, Library };
+    enum class Page { Menu, Input, Artwork, Browser, Graphics, Stats, Shaders, Library, Ds4 };
     Page page = Page::Menu;
     float page_anim = 1;
     int menu_sel = 0; // kMenuInput, kMenuGraphics, kMenuShaders, kMenuStats, kMenuLibrary, kMenuArtwork, kMenuAbout
-    static constexpr int kMenuInput = 0, kMenuGraphics = 1, kMenuShaders = 2, kMenuStats = 3, kMenuLibrary = 4, kMenuArtwork = 5, kMenuAbout = 6,
-                         kMenuRows = 7;
+    // 0.3.1.0: + DS4 Bridge after Input (eight rows)
+    static constexpr int kMenuInput = 0, kMenuDs4 = -1, kMenuGraphics = 1, kMenuShaders = 2, kMenuStats = 3, kMenuLibrary = 4, kMenuArtwork = 5,
+                         kMenuAbout = 6, kMenuRows = 7;
     int lib_force = -1; // prerender only: draw the Library page as if homebrew were shown (1) / hidden (0)
     // ---- 0.0.29.0 the USB installer (a modal over the library) ----
     std::unique_ptr<install::Installer> inst;
@@ -245,6 +250,26 @@ struct LauncherUi::Impl {
     bool fw_open = false;
     float fw_anim = 0;
     bool fw_busy() const { return fw_open && (fws.phase == firmware::Phase::Scanning || fws.phase == firmware::Phase::Copying || fws.phase == firmware::Phase::Installing); }
+    // 0.3.0.11: the Konami code, fed with the newly pressed buttons of each frame; true on the frame it completes
+    int konami_pos = 0;
+    bool konami(uint32_t edge) {
+        static constexpr uint32_t seq[10] = { kDUp, kDUp, kDDown, kDDown, kDLeft, kDRight, kDLeft, kDRight, kB, kA };
+        edge &= kA | kB | kX | kY | kLB | kRB | kView | kMenu | kL3 | kR3 | kDUp | kDDown | kDLeft | kDRight;
+        if (!edge || theme::orange())
+            return false;
+        if (edge == seq[konami_pos])
+            ++konami_pos;
+        else if (edge == kDUp)
+            konami_pos = konami_pos == 2 ? 2 : 1; // "Up Up Up ..." still counts as the first two
+        else
+            konami_pos = 0;
+        if (konami_pos < 10)
+            return false;
+        konami_pos = 0;
+        theme::set_orange();
+        return true;
+    }
+
     void fw_buttons(uint32_t edge) {
         using firmware::Phase;
         if (fw_busy())
@@ -319,9 +344,9 @@ struct LauncherUi::Impl {
     std::wstring gm_error;
     uint64_t gm_freed = 0;
     bool gm_shared = false;
-    static constexpr int kGmRows = 6; // resolution, async, pre-warm, overlay, reset, uninstall
+    static constexpr int kGmRows = 7; // resolution, async, pre-warm, overlay, frame rate (0.2.0.46), reset, uninstall
     // ---- 0.1.1.0 Settings > Library: the USB install folder (row 1) and its folder picker ----
-    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Install Folder
+    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Install Folder, 2 = Launcher Sounds (0.3.0.0)
     bool fp_open = false;
     float fp_anim = 0;
     std::unique_ptr<install::FolderBrowser> fp;
@@ -330,6 +355,8 @@ struct LauncherUi::Impl {
     std::wstring fp_return; // after "up": the entry to select again (the folder we came from)
     int shader_row = 0; // 0.0.28.3 Shader Compilation page: 0 = asynchronous compilation, 1 = pre-warm at launch
     int stats_row = 0; // 0.0.28.0 Statistics page: 0 = the toggle, 1 = the display mode
+    int ds4_row = 0;   // 0.3.1.0 DS4 Bridge page: 0 enable, 1 bridge, 2 rear touch, 3 debug overlay
+    float ds4_discover_t = 0; // seconds since the page last asked for a discovery
     float gfx_thumb = -1; // animated slider thumb position 0..1 (-1 = snap on first draw)
     float gfx_bump = 0;   // 1 when an adjustment hits an end of the range, decays
     std::wstring local_state, version;
@@ -348,7 +375,7 @@ struct LauncherUi::Impl {
     int art_sel = 0; // 0 = the key row, 1.. = apps
     float art_scroll = 0;
     // text entry (system keyboard through host_text.cpp)
-    enum class EditTarget { None, Key, Search } editing = EditTarget::None;
+    enum class EditTarget { None, Key, Search, Ds4Ip } editing = EditTarget::None;
     std::wstring edit_text;
     float edit_t = 0;
     bool edit_seen_visible = false;
@@ -931,6 +958,7 @@ struct LauncherUi::Impl {
                 if (n != sel) {
                     sel = n;
                     change_pulse = 1;
+                    lsnd::play(lsnd::Move); // 0.2.0.74
                 }
             }
             return;
@@ -939,8 +967,12 @@ struct LauncherUi::Impl {
         case Page::Menu:
             if (dy < 0 && menu_sel == 0)
                 zone = Zone::Tabs;
-            else if (dy)
+            else if (dy) {
+                const int vitox_prev = menu_sel;
                 menu_sel = std::clamp(menu_sel + dy, 0, kMenuRows - 1);
+                if (menu_sel != vitox_prev)
+                    lsnd::play(lsnd::Move); // 0.2.0.74: the Settings menu rows too
+            }
             break;
         case Page::Input:
             if (dy)
@@ -967,9 +999,11 @@ struct LauncherUi::Impl {
             break;
         case Page::Library:
             if (dy)
-                lib_row = std::clamp(lib_row + dy, 0, 1);
+                lib_row = std::clamp(lib_row + dy, 0, 2);
             else if (dx && lib_row == 0)
                 library_set(dx > 0); // right = ON, left = OFF
+            else if (dx && lib_row == 2)
+                sounds_set(dx > 0);
             break;
         case Page::Stats:
             if (dy)
@@ -982,6 +1016,8 @@ struct LauncherUi::Impl {
         }
     }
     void switch_tab(Tab t) {
+        if (t == Tab::Settings && tab != Tab::Settings)
+            lsnd::play(lsnd::Settings); // 0.2.0.74
         tab = t;
         content_anim = 0;
         if (t == Tab::Settings)
@@ -1008,7 +1044,8 @@ struct LauncherUi::Impl {
             stats_row = 0;
         if (p == Page::Shaders)
             shader_row = 0;
-        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library" };
+        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library", "Ds4" };
+        static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(Page::Ds4) + 1, "one name per Page"); // 0.3.1.0
         log_line(Log::Lifecycle, "launcher ui: settings page %s", kNames[static_cast<int>(p)]);
     }
 
@@ -1044,8 +1081,12 @@ struct LauncherUi::Impl {
             prev_buttons = b;
             return false;
         }
-        const uint32_t edge = b & ~prev_buttons;
+        uint32_t edge = b & ~prev_buttons;
         prev_buttons = b;
+        // 0.3.0.11 easter egg: Up Up Down Down Left Right Left Right B A turns the whole UI orange until the app closes.
+        // The finishing A is swallowed so it does not also start a game or press a button.
+        if (konami(edge))
+            edge &= ~kA;
         // directions: press, then auto-repeat (faster the longer it is held)
         const uint32_t dirs = b & (kDLeft | kDRight | kDUp | kDDown);
         const auto now = Clock::now();
@@ -1086,6 +1127,7 @@ struct LauncherUi::Impl {
         }
         // 0.0.30.0: Menu on a library card opens that game's menu (its own settings + uninstall)
         if ((edge & kMenu) && tab == Tab::Library && zone == Zone::Content && !on_plus()) {
+            lsnd::play(lsnd::Settings); // 0.2.0.79: opening a game's own settings
             open_game_menu();
             return false;
         }
@@ -1148,8 +1190,10 @@ struct LauncherUi::Impl {
             if (zone == Zone::Tabs) {
                 zone = Zone::Content;
             } else if (tab == Tab::Library) {
-                if (!on_plus())
+                if (!on_plus()) {
+                    lsnd::play(lsnd::Launch); // 0.2.0.74: keeps sounding while the game starts
                     return true;
+                }
                 open_installer();
             } else if (tab == Tab::Settings) {
                 if (page == Page::Menu) {
@@ -1168,6 +1212,8 @@ struct LauncherUi::Impl {
                 } else if (page == Page::Library) {
                     if (lib_row == 0)
                         library_set(!library_show_homebrew());
+                    else if (lib_row == 2)
+                        sounds_set(!library_ui_sounds());
                     else
                         fp_open_picker();
                 } else if (page == Page::Shaders) {
@@ -1211,6 +1257,14 @@ struct LauncherUi::Impl {
     }
 
     // ---- Library page (0.0.29.0): saved at once, the library updates at once ----
+    void sounds_set(bool on) { // 0.3.0.0
+        if (library_ui_sounds() == on)
+            return;
+        library_set_ui_sounds(on);
+        if (on)
+            lsnd::play(lsnd::Move);
+        log_line(Log::Lifecycle, "launcher ui: launcher sounds %s, saved", on ? "ON" : "OFF");
+    }
     void library_set(bool show) {
         if (library_show_homebrew() == show)
             return;
@@ -1441,19 +1495,21 @@ struct LauncherUi::Impl {
                 if (order[k] == gm_cfg.stats)
                     i = k;
             gm_cfg.stats = order[(i + d + 4) % 4];
+        } else if (gm_row == 4) {
+            gm_cfg.fps60 = game_fps60(gm_app.title_id, gm_cfg) ? 0 : 1; // 0.2.0.46: two values, any direction toggles
         } else {
             return;
         }
         game_config_set(gm_app.title_id, gm_cfg);
-        log_line(Log::Lifecycle, "launcher ui: %s settings: resolution %.1f async %d pre-warm %d overlay %d (0/-1 = global), saved", gm_app.title_id,
-            gm_cfg.resolution, gm_cfg.async, gm_cfg.prewarm, gm_cfg.stats);
+        log_line(Log::Lifecycle, "launcher ui: %s settings: resolution %.1f async %d pre-warm %d overlay %d frame rate %s (0/-1 = global), saved", gm_app.title_id,
+            gm_cfg.resolution, gm_cfg.async, gm_cfg.prewarm, gm_cfg.stats, game_fps60(gm_app.title_id, gm_cfg) ? "60" : "game");
     }
     void gm_move(int dx, int dy) {
         if (gm_confirm || gm_state != 0)
             return;
         if (dy)
             gm_row = std::clamp(gm_row + dy, 0, kGmRows - 1);
-        else if (dx && gm_row < 4)
+        else if (dx && gm_row < 5)
             gm_change(dx);
     }
     void gm_buttons(uint32_t edge) {
@@ -1471,9 +1527,9 @@ struct LauncherUi::Impl {
         if (edge & (kB | kMenu)) {
             close_game_menu();
         } else if (edge & kA) {
-            if (gm_row < 4) {
+            if (gm_row < 5) {
                 gm_change(1);
-            } else if (gm_row == 4) {
+            } else if (gm_row == 5) {
                 gm_cfg = GameConfig{};
                 game_config_set(gm_app.title_id, gm_cfg);
                 show_toast(L"Global settings restored for " + gm_title);
@@ -1580,7 +1636,7 @@ struct LauncherUi::Impl {
         edit_seen_visible = false;
         const std::u16string u(seed.begin(), seed.end());
         const bool shown = ht->show(u.data(), static_cast<uint32_t>(u.size()), 128);
-        log_line(Log::Lifecycle, "launcher ui: text entry %s (keyboard show -> %d)", t == EditTarget::Key ? "API key" : "search", shown ? 1 : 0);
+        log_line(Log::Lifecycle, "launcher ui: text entry %s (keyboard show -> %d)", t == EditTarget::Key ? "API key" : t == EditTarget::Ds4Ip ? "DS4 bridge IP" : "search", shown ? 1 : 0);
     }
     void edit_poll(float dt) {
         const VitoxHostText *ht = vitox_host_text();
@@ -1882,6 +1938,7 @@ struct LauncherUi::Impl {
         memcpy(c.card, glow_rect, sizeof(c.card));
         c.radius = 34 * k;
         c.fade = ease_out(intro) * (1.0f - ease_in_out(launch_t));
+        c.orange = theme::shader_flag();
         ctx->UpdateSubresource(cb.get(), 0, nullptr, &c, 0, 0);
         ID3D11RenderTargetView *rt = rtv.get();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
@@ -2488,24 +2545,24 @@ struct LauncherUi::Impl {
             { L"Artwork", L"Custom card and background art from SteamGridDB", sgdb_key.empty() ? L"No API key" : L"SteamGridDB", L"▣" },
             { L"About", L"The installed Vitox package (Package.Current)", version, L"i" },
         };
-        const float x0 = kLeft, x1 = kLeft + 1000, h = 80; // 0.0.29.0: seven rows (92 for six, 104 for five)
+        const float x0 = kLeft, x1 = kLeft + 1000, h = 80; // 0.3.1.0: eight rows (80 for seven, 92 for six, 104 for five)
         float y = 284;
         for (int i = 0; i < kMenuRows; ++i) {
             const bool focus = zone == Zone::Content && i == menu_sel;
-            row_frame(x0, y, x1, y + h, focus, a, 24);
+            row_frame(x0, y, x1, y + h, focus, a, 22);
             brush->SetColor(rgba(0x8A4DFF, 0.35f * a));
-            dc->FillEllipse(D2D1::Ellipse({ (x0 + 58) * k, (y + h / 2) * k }, 26 * k, 26 * k), brush.get());
-            const float iw = measure(rows[i].icon, 28, DWRITE_FONT_WEIGHT_BOLD);
-            text(rows[i].icon, x0 + 58 - iw / 2, y + h / 2 - 20, 28, DWRITE_FONT_WEIGHT_BOLD, rgba(0xEADFFF, a));
-            text(rows[i].label, x0 + 108, y + 8, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 600);
-            text(rows[i].desc, x0 + 108, y + 46, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 600);
+            dc->FillEllipse(D2D1::Ellipse({ (x0 + 56) * k, (y + h / 2) * k }, 24 * k, 24 * k), brush.get());
+            const float iw = measure(rows[i].icon, 26, DWRITE_FONT_WEIGHT_BOLD);
+            text(rows[i].icon, x0 + 56 - iw / 2, y + h / 2 - 19, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(0xEADFFF, a));
+            text(rows[i].label, x0 + 104, y + 5, 26, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 600);
+            text(rows[i].desc, x0 + 104, y + 40, 17, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 600);
             float px = x1 - 36;
             if (i != kMenuAbout) {
                 text(L"›", x1 - 52, y + h / 2 - 30, 40, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, a));
                 px -= 30;
             }
             pill(rows[i].value, px, y + h / 2, a, 0x8A4DFF, 0.32f, 0xF2EBFF, i == kMenuAbout ? L"Consolas" : L"Segoe UI", 22);
-            y += h + 10;
+            y += h + 8;
         }
         // a preview of the focused page on the right
         if (menu_sel == kMenuInput) {
@@ -2973,8 +3030,21 @@ struct LauncherUi::Impl {
             fill_round(vx, vy, vx + vw, vy + 48, 24, rgba(folder.empty() ? 0x3A1B70 : 0x8A4DFF, (folder.empty() ? 0.45f : 0.30f) * a));
             text(v, vx + 20, vy + 9, 24, DWRITE_FONT_WEIGHT_BOLD, rgba(folder.empty() ? 0xC9B8EE : 0xFFFFFF, a), vw - 40, 0, false, vf);
         }
-        text(L"INSTALLING GAMES AND DLC", kLeft, 604, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
-        draw_plus_tile(kLeft, 644, 150, a, false);
+        {
+            // 0.3.0.0: launcher UI sounds
+            const bool son = library_ui_sounds();
+            const float x0 = kLeft, x1 = 1770, y0 = 574, y1 = 686;
+            row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 2, a, 26);
+            text(L"Launcher Sounds", x0 + 40, y0 + 22, 29, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
+            text(son ? L"Sounds play when you move between tiles, open Settings or a game's menu, and start a game"
+                     : L"The launcher is silent (games keep their own sound)",
+                x0 + 40, y0 + 66, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
+            const float sw = 104, sh = 52, sx = x1 - 60 - sw - 90, sy = (y0 + y1) / 2 - sh / 2;
+            draw_switch(sx, sy, son, a, sw, sh);
+            text(son ? L"ON" : L"OFF", sx + sw + 22, sy + 9, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(son ? 0xFFFFFF : 0x8F7DB8, a));
+        }
+        text(L"INSTALLING GAMES AND DLC", kLeft, 724, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
+        draw_plus_tile(kLeft, 764, 150, a, false);
         const wchar_t *lines[4] = {
             L"Select the + tile at the end of the library, then choose a .zip or .vpk archive on a USB drive.",
             L"Games and homebrew appear in the library; updates merge into their game; DLC goes to the game's add-on content.",
@@ -2982,7 +3052,7 @@ struct LauncherUi::Impl {
             L"Decrypted dumps install as they are; NoNpDrm dumps are decrypted with their license (work.bin) while installing.",
         };
         for (int i = 0; i < 4; ++i) {
-            const float ly = 652.0f + i * 50.0f;
+            const float ly = 764.0f + i * 40.0f;
             glyph_badge(kLeft + 196, ly + 14, 14, i == 3 ? L"!" : L"i", 0x6A35E8, a, 16);
             text(lines[i], kLeft + 226, ly, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(i == 3 ? 0xEADFFF : 0xB9A6E0, a), 1400);
         }
@@ -3256,7 +3326,8 @@ struct LauncherUi::Impl {
             const wchar_t *global = !stats_enabled() ? L"Global  (OFF)" : stats_mode() == StatsMode::Full ? L"Global  (Full)" : L"Global  (FPS Only)";
             return gm_cfg.stats < 0 ? global : gm_cfg.stats == 0 ? L"OFF" : gm_cfg.stats == 1 ? L"FPS Only" : L"Full Performance";
         }
-        case 4: return gm_cfg.is_global() ? L"Using global settings" : L"Custom";
+        case 4: return game_fps60(gm_app.title_id, gm_cfg) ? (game_fps60_default(gm_app.title_id) ? L"60 FPS  (recommended)" : L"60 FPS  (experimental)") : L"Game default";
+        case 5: return gm_cfg.is_global() ? L"Using global settings" : L"Custom";
         default: return gm_size_text();
         }
     }
@@ -3322,22 +3393,23 @@ struct LauncherUi::Impl {
         }
         text(L"THIS GAME'S SETTINGS", lx0 + 4, ly - 30, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, ma), 600, 4);
         static const wchar_t *const kLabels[kGmRows] = { L"Internal Resolution", L"Asynchronous Shader Compilation", L"Pipeline Pre-warm at Launch",
-            L"Performance Overlay", L"Reset to Global Settings", L"Uninstall" };
+            L"Performance Overlay", L"Frame Rate", L"Reset to Global Settings", L"Uninstall" };
         for (int i = 0; i < kGmRows; ++i) {
-            const float ry = ly + i * 82.0f + (i >= 4 ? 18.0f : 0.0f), rh = 70;
+            const float ry = ly + i * 76.0f + (i >= 5 ? 16.0f : 0.0f), rh = 66;
             const bool focus = i == gm_row;
             row_frame(lx0, ry, lx1, ry + rh, focus, ma, 22);
-            text(kLabels[i], lx0 + 30, ry + 19, 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(i == 5 ? 0xFFB0BC : 0xFFFFFF, ma), 560);
+            text(kLabels[i], lx0 + 30, ry + 19, 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(i == 6 ? 0xFFB0BC : 0xFFFFFF, ma), 560);
             const std::wstring v = gm_value(i);
-            const bool custom = (i == 0 && gm_cfg.resolution > 0) || (i == 1 && gm_cfg.async >= 0) || (i == 2 && gm_cfg.prewarm >= 0) || (i == 3 && gm_cfg.stats >= 0);
+            const bool custom = (i == 0 && gm_cfg.resolution > 0) || (i == 1 && gm_cfg.async >= 0) || (i == 2 && gm_cfg.prewarm >= 0) || (i == 3 && gm_cfg.stats >= 0)
+                || (i == 4 && gm_cfg.fps60 >= 0);
             float px = lx1 - 24;
-            if (focus && i < 4) {
+            if (focus && i < 5) {
                 text(L"›", lx1 - 40, ry + 12, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, ma));
                 px -= 26;
             }
-            const float left = pill(v, px, ry + rh / 2, ma, i == 5 ? 0x7A1E3A : custom ? 0x8A4DFF : 0x3A1B70, custom ? 0.55f : 0.5f, custom ? 0xFFFFFF : 0xC9B8EE,
+            const float left = pill(v, px, ry + rh / 2, ma, i == 6 ? 0x7A1E3A : custom ? 0x8A4DFF : 0x3A1B70, custom ? 0.55f : 0.5f, custom ? 0xFFFFFF : 0xC9B8EE,
                 L"Segoe UI", 20);
-            if (focus && i < 4)
+            if (focus && i < 5)
                 text(L"‹", left - 26, ry + 12, 34, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xC9A2FF, ma));
         }
         text(L"Changes are saved at once and apply the next time this game starts. “Global” follows Settings.", lx0 + 4, y1 - 52, 18,
@@ -3828,8 +3900,9 @@ struct LauncherUi::Impl {
         const float x0 = 420, x1 = 1500, y0 = 110, y1 = 360;
         fill_gradient_round(x0, y0, x1, y1, 34, rgba(0x2A1458, 0.98f * a), rgba(0x170A30, 0.98f * a));
         stroke_round(x0, y0, x1, y1, 34, rgba(0xC9A2FF, 0.5f * a), 1.5f);
-        const bool key = editing == EditTarget::Key;
-        text(key ? L"SteamGridDB API key" : L"Search SteamGridDB", x0 + 44, y0 + 30, 30, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a));
+        const bool key = editing == EditTarget::Key || editing == EditTarget::Ds4Ip;
+        const bool ip = editing == EditTarget::Ds4Ip;
+        text(ip ? L"DS4 bridge IP address" : key ? L"SteamGridDB API key" : L"Search SteamGridDB", x0 + 44, y0 + 30, 30, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a));
         const float fx0 = x0 + 44, fx1 = x1 - 44, fy0 = y0 + 92, fy1 = y0 + 156;
         fill_round(fx0, fy0, fx1, fy1, 18, rgba(0x0E061E, a));
         stroke_round(fx0, fy0, fx1, fy1, 18, rgba(0xB07CFF, 0.8f * a), 2.0f);
@@ -3839,7 +3912,8 @@ struct LauncherUi::Impl {
             brush->SetColor(rgba(0xE7D6FF, a));
             dc->FillRectangle(R(fx0 + 24 + tw, fy0 + 14, fx0 + 27 + tw, fy1 - 14), brush.get());
         }
-        text(key ? L"Type with the on-screen keyboard. Press Enter (or ≡ Menu) to save; leave it empty to remove the key."
+        text(ip ? L"The bridge's IP address, for example 192.168.1.50 (its README shows how to find it). Leave it empty to search automatically."
+            : key ? L"Type with the on-screen keyboard. Press Enter (or ≡ Menu) to save; leave it empty to remove the key."
                  : L"Type a game name with the on-screen keyboard. Press Enter (or ≡ Menu) to search.",
             x0 + 44, y0 + 180, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), x1 - x0 - 88);
     }
@@ -3922,9 +3996,9 @@ struct LauncherUi::Impl {
                 x += button_hint(x, y, L"B", L"Cancel", 0xB23A48, a);
             } else {
                 x += button_hint(x, y, L"▲▼", L"Select", 0x4B2E8F, a);
-                if (gm_row < 4)
+                if (gm_row < 5)
                     x += button_hint(x, y, L"◀▶", L"Change", 0x4B2E8F, a);
-                x += button_hint(x, y, L"A", gm_row < 4 ? L"Next value" : gm_row == 4 ? L"Reset" : L"Uninstall…", 0x3E9A4F, a);
+                x += button_hint(x, y, L"A", gm_row < 5 ? L"Next value" : gm_row == 5 ? L"Reset" : L"Uninstall…", 0x3E9A4F, a);
                 x += button_hint(x, y, L"B", L"Close", 0xB23A48, a);
                 right = L"Settings for this game only";
             }
@@ -3956,7 +4030,7 @@ struct LauncherUi::Impl {
             right = L"Applies the next time a game starts";
         } else if (page == Page::Library) {
             x += button_hint(x, y, L"\u25B2\u25BC", L"Select", 0x4B2E8F, a);
-            if (lib_row == 0) {
+            if (lib_row == 0 || lib_row == 2) {
                 x += button_hint(x, y, L"\u25C0\u25B6", L"Change", 0x4B2E8F, a);
                 x += button_hint(x, y, L"A", L"Toggle", 0x3E9A4F, a);
             } else {
@@ -3965,7 +4039,7 @@ struct LauncherUi::Impl {
                     x += button_hint(x, y, L"X", L"Whole drive", 0x2F6FD0, a);
             }
             x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
-            right = lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
+            right = lib_row == 2 ? L"Saved at once" : lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
         } else if (page == Page::Graphics) {
             x += button_hint(x, y, L"\u25C0\u25B6", L"Adjust", 0x4B2E8F, a);
             x += button_hint(x, y, L"A", L"Confirm", 0x3E9A4F, a);

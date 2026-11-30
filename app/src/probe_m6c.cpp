@@ -17,6 +17,7 @@
 // (MaxFrameLatency 1) paces the host, image reuse is gated on the copy fence, and a labelled, counted watchdog
 // switches to a CPU wait on the shared fence if the host queue stops advancing although the value is visible.
 #include "common.h"
+#include "ui_theme.h" // 0.3.0.11: Konami-code orange theme (shader flag)
 
 #include <vitox_external_present.h>
 #include <vitox_host_input.h> // 0.0.24.54: touch cursor
@@ -714,7 +715,7 @@ private:
     void cursor_init() {
         D3D12_ROOT_PARAMETER rp{};
         rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        rp.Constants = { 0, 0, 8 };
+        rp.Constants = { 0, 0, 9 }; // 0.3.0.11: + the orange theme flag
         rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_ROOT_SIGNATURE_DESC rd{ 1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
         com_ptr<ID3DBlob> blob, err;
@@ -902,7 +903,7 @@ private:
         const OverlayItemRect &it = panel_items_[ov.selected == 0 ? 0 : 1];
         const float k[20] = { fw, fh, ov.anim, ov.time_s, static_cast<float>(panel_w_), static_cast<float>(panel_h_), static_cast<float>(panel_w_ * 4),
             static_cast<float>(panel_h_), it.x0, it.y0, it.x1, it.y1, ov.confirm_anim, ov.press_s, std::fmod(gt, 3600.0f), fh / 1080.0f,
-            stats_enabled() ? 0.5f : 0.0f, 0, 0, 0 };
+            stats_enabled() ? 0.5f : 0.0f, theme::shader_flag(), 0, 0 };
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = cursor_rtv_->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += bi * cursor_rtv_size_;
         cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -977,7 +978,7 @@ private:
     }
 
     // ---- 0.0.28.0 performance statistics overlay (perf_stats.cpp draws the panel on the CPU; shaders/stats.hlsl) ----
-    static constexpr uint32_t kStatsTexW = 400, kStatsTexH = 300; // at 1080p; scaled with the output height
+    static constexpr uint32_t kStatsTexW = 400, kStatsTexH = 460; // at 1080p; scaled with the output height (0.3.1.0: + DS4 debug)
     void stats_init() {
         const float k = static_cast<float>(h_) / 1080.0f;
         stats_tw_ = static_cast<uint32_t>(kStatsTexW * k + 0.5f);
@@ -1062,7 +1063,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         const float dt = stats_last_ == std::chrono::steady_clock::time_point{} ? 0.0f : std::min(0.1f, std::chrono::duration<float>(now - stats_last_).count());
         stats_last_ = now;
-        const bool want = stats_enabled();
+        const bool want = stats_panel_wanted(); // 0.3.1.0: + the DS4 bridge debug section
         // a 250 ms fade in / out; nothing is shown until the first real sample exists
         stats_alpha_ = want ? std::min(1.0f, stats_alpha_ + dt / 0.25f) : std::max(0.0f, stats_alpha_ - dt / 0.25f);
         uint32_t w = 0, h = 0, v = 0;
@@ -1262,8 +1263,8 @@ private:
             vh = fw / vita, vy = (fh - vh) / 2;
         const auto ease = [](float t) { t = std::clamp(t, 0.0f, 1.0f); return 1 - (1 - t) * (1 - t) * (1 - t); };
         cursor_press_ += ((c.pressed ? 1.0f : 0.0f) - cursor_press_) * 0.45f; // eased toward the button state per frame
-        const float k[8] = { vx + c.x * vw, vy + c.y * vh, fw, fh, 26.0f * fh / 1080.0f, cursor_press_, ease(c.shown_s / 0.18f),
-            c.press_s >= 0 ? c.press_s / 0.42f : 1.0f };
+        const float k[9] = { vx + c.x * vw, vy + c.y * vh, fw, fh, 26.0f * fh / 1080.0f, cursor_press_, ease(c.shown_s / 0.18f),
+            c.press_s >= 0 ? c.press_s / 0.42f : 1.0f, theme::shader_flag() };
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
         b.Transition.pResource = back;
@@ -1277,7 +1278,7 @@ private:
         cl->RSSetScissorRects(1, &scissor);
         cl->SetGraphicsRootSignature(cursor_rs_.get());
         cl->SetPipelineState(cursor_pso_.get());
-        cl->SetGraphicsRoot32BitConstants(0, 8, k, 0);
+        cl->SetGraphicsRoot32BitConstants(0, 9, k, 0);
         cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         cl->DrawInstanced(4, 1, 0, 0);
         return true;

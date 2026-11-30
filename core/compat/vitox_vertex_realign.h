@@ -90,7 +90,11 @@ inline uint8_t *vitox_repack_stream(const uint8_t *stream, uint32_t size, uint32
         for (uint32_t r = 0; r < l.ranges; r++)
             elem = std::max<uint32_t>(elem, l.dst[r] + vitox_align4(l.len[r]));
     new_size = std::max<uint32_t>(vertices * elem, 4);
-    uint8_t *out = new uint8_t[new_size];
+    // 0.2.0.49 PERF: one scratch buffer per thread (was new[]/delete[] per draw); valid until the next call on this thread
+    static thread_local std::vector<uint8_t> scratch;
+    if (scratch.size() < new_size)
+        scratch.resize(new_size);
+    uint8_t *out = scratch.data();
     std::memset(out, 0, new_size);
     for (uint32_t v = 0; v < vertices; v++) {
         for (uint32_t r = 0; r < l.ranges; r++) {

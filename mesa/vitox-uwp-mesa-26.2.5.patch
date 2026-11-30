@@ -1,43 +1,7 @@
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/util/u_debug_symbol.c b/C:/Vitox/Vitox-M6/mesa/src/util/u_debug_symbol.c
-index 5f8da42..4749387 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/util/u_debug_symbol.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/util/u_debug_symbol.c
-@@ -42,7 +42,8 @@
- #include "util/hash_table.h"
- 
- 
--#if DETECT_OS_WINDOWS
-+/* Vitox (WindowsStore): DbgHelp is desktop-only; addresses are printed instead (as on other OSes). */
-+#if DETECT_OS_WINDOWS && !defined(VITOX_UWP)
- 
- #include <windows.h>
- #include <stddef.h>
-@@ -238,7 +239,7 @@ debug_symbol_name_dbghelp(const void *addr, char* buf, unsigned size)
- void
- debug_symbol_name(const void *addr, char* buf, unsigned size)
- {
--#if DETECT_OS_WINDOWS
-+#if DETECT_OS_WINDOWS && !defined(VITOX_UWP)
-    if (debug_symbol_name_dbghelp(addr, buf, size)) {
-       return;
-    }
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/util/u_debug.c b/C:/Vitox/Vitox-M6/mesa/src/util/u_debug.c
-index 45ea231..38c3b2e 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/util/u_debug.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/util/u_debug.c
-@@ -87,7 +87,7 @@ debug_disable_win32_error_dialogs(void)
-     */
-    UINT uMode = SetErrorMode(0);
-    SetErrorMode(uMode);
--#ifndef _GAMING_XBOX
-+#if !defined(_GAMING_XBOX) && !defined(VITOX_UWP) /* Vitox: SEM_* are desktop-only, as on Xbox GDK */
-    if (uMode & SEM_FAILCRITICALERRORS) {
-       /* Disable assertion failure message box.
-        * http://msdn.microsoft.com/en-us/library/sas1dkb2.aspx
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/compiler/dxil_validator.cpp b/C:/Vitox/Vitox-M6/mesa/src/microsoft/compiler/dxil_validator.cpp
+diff --git a/src/microsoft/compiler/dxil_validator.cpp b/src/microsoft/compiler/dxil_validator.cpp
 index fab8c85..17cd13d 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/compiler/dxil_validator.cpp
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/compiler/dxil_validator.cpp
+--- a/src/microsoft/compiler/dxil_validator.cpp
++++ b/src/microsoft/compiler/dxil_validator.cpp
 @@ -107,7 +107,7 @@ get_validator_version(IDxcValidator *val)
     return NO_DXIL_VALIDATION;
  }
@@ -56,11 +20,191 @@ index fab8c85..17cd13d 100644
     case DXIL_VALIDATOR_1_6: {
        uint64_t dxil_version = get_dll_version(mod);
        static constexpr uint64_t known_bad_version =
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_cmd_buffer.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_cmd_buffer.c
-index fd85f88..adaa606 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_cmd_buffer.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_cmd_buffer.c
-@@ -1078,8 +1078,17 @@ dzn_EndCommandBuffer(VkCommandBuffer commandBuffer)
+diff --git a/src/microsoft/compiler/nir_to_dxil.c b/src/microsoft/compiler/nir_to_dxil.c
+index d8522a1..709ae5f 100644
+--- a/src/microsoft/compiler/nir_to_dxil.c
++++ b/src/microsoft/compiler/nir_to_dxil.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "nir_to_dxil.h"
++#include <stdio.h>
+ 
+ #include "dxil_container.h"
+ #include "dxil_dump.h"
+@@ -3615,14 +3616,20 @@ emit_store_output_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *in
+          &ctx->mod.outputs[io_index];
+       unsigned comp_size = intr->src[0].ssa->bit_size == 64 ? 2 : 1;
+       unsigned comp_mask = 0;
++#ifdef VITOX_UWP /* Vitox 0.0.24.82: the mask must sit at the component this store writes (nir_intrinsic_component), not at the
++                  variable's first component - a scalar store to .y was recorded as .x (see the load-side note) */
++      const unsigned vitox_mask_shift = nir_intrinsic_component(intr);
++#else
++      const unsigned vitox_mask_shift = var_base_component;
++#endif
+       if (is_tess_level)
+          comp_mask = 1;
+       else if (comp_size == 1)
+-         comp_mask = writemask << var_base_component;
++         comp_mask = writemask << vitox_mask_shift;
+       else {
+          for (unsigned i = 0; i < intr->num_components; ++i)
+             if ((writemask & (1 << i)))
+-               comp_mask |= 3 << ((i + var_base_component) * comp_size);
++               comp_mask |= 3 << ((i + vitox_mask_shift) * comp_size);
+       }
+       for (unsigned r = 0; r < sig_rec->num_elements; ++r)
+          sig_rec->elements[r].never_writes_mask &= ~comp_mask;
+@@ -3761,7 +3768,14 @@ emit_load_input_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr
+          &ctx->mod.inputs[io_index];
+       unsigned comp_size = intr->def.bit_size == 64 ? 2 : 1;
+       unsigned comp_mask = (1 << (intr->num_components * comp_size)) - 1;
++#ifdef VITOX_UWP /* Vitox 0.0.24.82: shift to the component this load reads. Upstream shifts by the variable's first component,
++                  so scalarized loads of .y/.z/.w all set .x and the input signature's always-reads mask under-reports
++                  (Gravity Rush PS 3359937f: every input "Used x"). The Xbox shader compiler (XBSC) links VS+PS and crashed
++                  on such a pair. */
++      comp_mask <<= (nir_intrinsic_component(intr) * comp_size);
++#else
+       comp_mask <<= (var_base_component * comp_size);
++#endif
+       if (is_tess_level)
+          comp_mask = 1;
+       for (unsigned r = 0; r < sig_rec->num_elements; ++r)
+@@ -3859,7 +3873,11 @@ emit_load_interpolated_input(struct ntd_context *ctx, nir_intrinsic_instr *intr)
+       struct dxil_signature_record *sig_rec = &ctx->mod.inputs[io_index];
+       unsigned comp_size = intr->def.bit_size == 64 ? 2 : 1;
+       unsigned comp_mask = (1 << (intr->num_components * comp_size)) - 1;
++#ifdef VITOX_UWP /* Vitox 0.0.24.82: as in emit_load_input_via_intrinsic - the component this load reads */
++      comp_mask <<= (nir_intrinsic_component(intr) * comp_size);
++#else
+       comp_mask <<= (var_base_component * comp_size);
++#endif
+       for (unsigned r = 0; r < sig_rec->num_elements; ++r)
+          sig_rec->elements[r].always_reads_mask |= (comp_mask & sig_rec->elements[r].mask);
+ 
+@@ -6359,6 +6377,74 @@ optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
+    NIR_PASS(_, s, nir_lower_undef_to_zero, NULL);
+ }
+ 
++#ifdef VITOX_UWP
++/* Vitox 0.0.24.196 XBOX FIX: optimize_nir itself creates u2u32(f2f16(x)) in some of Gravity Rush's character pixel
++ * shaders (no 16-bit instruction exists before nir_to_dxil). f2f16 is a native half -> the DXIL declares
++ * NativeLowPrecision -> CreatePipelineState E_INVALIDARG on the Xbox (Native16Bit=0) -> the character draws are
++ * dropped. After the last optimize_nir, u2u32(f2f16*(x)) becomes the fp16 bit pattern of x in 32-bit ALU ops. */
++static nir_def *
++vitox_ntd_f32_to_half_bits(nir_builder *b, nir_def *x, bool rtz)
++{
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff);
++   nir_def *sign16 = nir_ushr_imm(b, nir_iand_imm(b, x, 0x80000000), 16);
++   /* normal half range: drop 13 mantissa bits (RTNE on the bit pattern, or truncate for rtz) */
++   nir_def *lsb = nir_iand_imm(b, nir_ushr_imm(b, mag, 13), 1);
++   nir_def *rmag = rtz ? nir_iand_imm(b, mag, 0xffffe000)
++                       : nir_iand_imm(b, nir_iadd(b, nir_iadd_imm(b, mag, 0xfff), lsb), 0xffffe000);
++   nir_def *normal = nir_iadd_imm(b, nir_ushr_imm(b, rmag, 13), -(112 << 10));
++   /* half subnormal range (|x| < 2^-14): round(|x| * 2^24) */
++   nir_def *scaled = nir_fmul_imm(b, mag, 16777216.0);
++   nir_def *sub = nir_f2u32(b, rtz ? nir_ftrunc(b, scaled) : nir_fround_even(b, scaled));
++   nir_def *res = nir_bcsel(b, nir_ult(b, mag, nir_imm_int(b, 0x38800000)), sub, normal);
++   /* overflow: RTNE -> inf, RTZ -> max finite (0x7bff) */
++   nir_def *ovf = nir_imm_int(b, rtz ? 0x7bff : 0x7c00);
++   res = nir_bcsel(b, nir_uge(b, rmag, nir_imm_int(b, 0x47800000)), ovf, res);
++   /* inf / NaN */
++   nir_def *special = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, mag, 0x7fffff), 0), nir_imm_int(b, 0x7e00),
++                                nir_imm_int(b, 0x7c00));
++   res = nir_bcsel(b, nir_uge(b, mag, nir_imm_int(b, 0x7f800000)), special, res);
++   return nir_ior(b, sign16, res);
++}
++
++static int
++vitox_ntd_lower_f2f16_bits(nir_shader *s)
++{
++   int n = 0;
++   nir_foreach_function_impl(impl, s) {
++      nir_builder b = nir_builder_create(impl);
++      int ni = 0;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_u2u32 || alu->def.num_components != 1 || nir_src_bit_size(alu->src[0].src) != 16)
++               continue;
++            nir_instr *pi = nir_def_instr(alu->src[0].src.ssa);
++            if (pi->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *cv = nir_instr_as_alu(pi);
++            if (cv->op != nir_op_f2f16 && cv->op != nir_op_f2f16_rtne && cv->op != nir_op_f2f16_rtz && cv->op != nir_op_f2fmp)
++               continue;
++            if (nir_src_bit_size(cv->src[0].src) != 32)
++               continue;
++            b.cursor = nir_before_instr(instr);
++            const unsigned c = cv->src[0].swizzle[alu->src[0].swizzle[0]];
++            nir_def *x = nir_channel(&b, cv->src[0].src.ssa, c);
++            nir_def_rewrite_uses(&alu->def, vitox_ntd_f32_to_half_bits(&b, x, cv->op == nir_op_f2f16_rtz));
++            ni++;
++         }
++      }
++      nir_progress(ni > 0, impl, nir_metadata_none);
++      n += ni;
++   }
++   if (n)
++      NIR_PASS(_, s, nir_opt_dce);
++   return n;
++}
++#endif
++
++
+ static
+ void dxil_fill_validation_state(struct ntd_context *ctx,
+                                 struct dxil_validation_state *state)
+@@ -6686,6 +6772,14 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
+    }
+ 
+    optimize_nir(s, opts);
++#ifdef VITOX_UWP
++   if (opts->lower_int16) {
++      const int vitox_n = vitox_ntd_lower_f2f16_bits(s);
++      static unsigned long vitox_logged;
++      if (vitox_n && vitox_logged++ < 200)
++         fprintf(stderr, "[vitox-f16fold] stage %d: nir_to_dxil u2u32(f2f16) -> 32-bit bits: %d\n", (int)s->info.stage, vitox_n);
++   }
++#endif
+ 
+    NIR_PASS(_, s, nir_remove_dead_variables,
+               nir_var_function_temp | nir_var_mem_constant | nir_var_mem_shared, NULL);
+diff --git a/src/microsoft/vulkan/dzn_cmd_buffer.c b/src/microsoft/vulkan/dzn_cmd_buffer.c
+index fd85f88..fc1717d 100644
+--- a/src/microsoft/vulkan/dzn_cmd_buffer.c
++++ b/src/microsoft/vulkan/dzn_cmd_buffer.c
+@@ -30,6 +30,10 @@
+ 
+ #include "dxil_spirv_nir.h"
+ 
++#ifndef VITOX_FBFETCH_FLUSH
++#define VITOX_FBFETCH_FLUSH 1 /* Vitox 0.0.24.110: ON again (0.0.24.109 A/B showed it is not the Gravity Rush geometry cause) */
++#endif
++
+ static void
+ dzn_cmd_buffer_exec_transition_barriers(struct dzn_cmd_buffer *cmdbuf,
+                                         D3D12_RESOURCE_BARRIER *barriers,
+@@ -676,6 +680,16 @@ dzn_cmd_buffer_create(const VkCommandBufferAllocateInfo *info,
+    cmdbuf->valid_sync = cmd_buffer_valid_sync[type];
+    cmdbuf->valid_access = cmd_buffer_valid_access[type];
+    cmdbuf->enhanced_barriers = pdev->options12.EnhancedBarriersSupported;
++#ifdef VITOX_UWP /* Vitox 0.0.24.106 DIAGNOSTIC: which barrier path this device uses (the fbfetch fix is in the legacy one) */
++   {
++      static bool logged;
++      if (!logged) {
++         logged = true;
++         fprintf(stderr, "[vitox-fbfetch] EnhancedBarriersSupported=%d\n", (int)pdev->options12.EnhancedBarriersSupported);
++         fflush(stderr);
++      }
++   }
++#endif
+ 
+ out:
+    if (result != VK_SUCCESS)
+@@ -1078,8 +1092,17 @@ dzn_EndCommandBuffer(VkCommandBuffer commandBuffer)
        dzn_cmd_buffer_gather_events(cmdbuf);
        dzn_cmd_buffer_gather_queries(cmdbuf);
        HRESULT hres = ID3D12GraphicsCommandList1_Close(cmdbuf->cmdlist);
@@ -78,7 +222,45 @@ index fd85f88..adaa606 100644
     }
  
     return vk_command_buffer_end(&cmdbuf->vk);
-@@ -1814,7 +1823,26 @@ dzn_cmd_buffer_alloc_internal_buf(struct dzn_cmd_buffer *cmdbuf,
+@@ -1148,6 +1171,37 @@ dzn_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+ 
+       VkImageLayout old_layout = ibarrier->oldLayout;
+       VkImageLayout new_layout = ibarrier->newLayout;
++#ifdef VITOX_UWP
++      /* Vitox 0.0.24.106 XBOX FIX (Catherine FB text/UI boxes): Vita3K's programmable-blending barrier before a draw that
++       * reads the colour attachment as a subpass input is GENERAL -> GENERAL (colour write -> input attachment read).
++       * Both map to COMMON, so the legacy path below drops it as a NOP and the shader reads stale / still-compressed
++       * render-target data (opaque black / colour boxes). Emit a real flush on that image: COMMON -> RENDER_TARGET ->
++       * PIXEL_SHADER_RESOURCE -> COMMON (the RT -> SRV step flushes and decompresses the colour caches). */
++      if (VITOX_FBFETCH_FLUSH && old_layout == VK_IMAGE_LAYOUT_GENERAL && new_layout == VK_IMAGE_LAYOUT_GENERAL &&
++          (ibarrier->srcAccessMask & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) &&
++          (ibarrier->dstAccessMask & (VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT)) &&
++          (image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
++         static const D3D12_RESOURCE_STATES seq[4] = {
++            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++            D3D12_RESOURCE_STATE_COMMON,
++         };
++         for (uint32_t s = 0; s < 3; s++) {
++            D3D12_RESOURCE_BARRIER b = {
++               .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++               .Transition = { .pResource = image->res, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                               .StateBefore = seq[s], .StateAfter = seq[s + 1] },
++            };
++            ID3D12GraphicsCommandList1_ResourceBarrier(cmdbuf->cmdlist, 1, &b);
++         }
++         static unsigned long logged;
++         if (logged++ < 3) {
++            fprintf(stderr, "[vitox-fbfetch] legacy GENERAL->GENERAL colour-write -> input-read barrier: emitted the RT->SRV flush (image %p)\n",
++                    (void *)image->res);
++            fflush(stderr);
++         }
++         continue;
++      }
++#endif
+       if ((image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+           old_layout == VK_IMAGE_LAYOUT_GENERAL &&
+           (ibarrier->srcAccessMask & VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+@@ -1814,7 +1868,26 @@ dzn_cmd_buffer_alloc_internal_buf(struct dzn_cmd_buffer *cmdbuf,
                                              &IID_ID3D12Resource,
                                              (void **)&res);
     if (FAILED(hres)) {
@@ -105,7 +287,7 @@ index fd85f88..adaa606 100644
     }
  
     struct dzn_internal_resource *entry =
-@@ -3229,7 +3257,13 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
+@@ -3229,7 +3302,13 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
           dzn_graphics_pipeline_get_state(gfx, &cmdbuf->state.pipeline_variant);
           if (gfx->multiview.native_view_instancing)
              view_instance_mask = gfx->multiview.view_mask;
@@ -119,7 +301,40 @@ index fd85f88..adaa606 100644
              view_instance_mask = 1;
  
           if (gfx->zsa.dynamic_depth_bias && gfx->use_gs_for_polygon_mode_point)
-@@ -3728,13 +3762,40 @@ dzn_cmd_buffer_triangle_fan_rewrite_index(struct dzn_cmd_buffer *cmdbuf,
+@@ -3240,6 +3319,9 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
+    ID3D12PipelineState *new_pipeline_state = pipeline->state;
+ 
+    if (old_pipeline_state != new_pipeline_state) {
++#ifdef VITOX_UWP /* 0.0.24.92: a failed variant PSO leaves pipeline->state NULL; never apply NULL (prepare_draw skips the draw) */
++      if (pipeline->state)
++#endif
+       ID3D12GraphicsCommandList1_SetPipelineState(cmdbuf->cmdlist, pipeline->state);
+       cmdbuf->state.pipeline = pipeline;
+    }
+@@ -3500,6 +3582,22 @@ dzn_cmd_buffer_update_vbviews(struct dzn_cmd_buffer *cmdbuf)
+ {
+    unsigned start, end;
+ 
++#ifdef VITOX_UWP /* 0.0.24.93: alias slots for unaligned input elements (see dzn_graphics_pipeline.vb) */
++   const struct dzn_graphics_pipeline *gfx =
++      (const struct dzn_graphics_pipeline *)cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
++   if (gfx) {
++      for (unsigned k = 0; k < gfx->vb.vitox_alias_count; k++) {
++         const unsigned slot = gfx->vb.count + k, delta = gfx->vb.vitox_alias_delta[k];
++         D3D12_VERTEX_BUFFER_VIEW v = cmdbuf->state.vb.views[gfx->vb.vitox_alias_src[k]];
++         if (v.BufferLocation) {
++            v.BufferLocation += delta;
++            v.SizeInBytes = v.SizeInBytes > delta ? v.SizeInBytes - delta : 0;
++         }
++         cmdbuf->state.vb.views[slot] = v;
++         BITSET_SET(cmdbuf->state.vb.dirty, slot);
++      }
++   }
++#endif
+    BITSET_FOREACH_RANGE(start, end, cmdbuf->state.vb.dirty, MAX_VBS)
+       ID3D12GraphicsCommandList1_IASetVertexBuffers(cmdbuf->cmdlist, start, end - start, &cmdbuf->state.vb.views[start]);
+ 
+@@ -3728,13 +3826,62 @@ dzn_cmd_buffer_triangle_fan_rewrite_index(struct dzn_cmd_buffer *cmdbuf,
     return VK_SUCCESS;
  }
  
@@ -135,8 +350,28 @@ index fd85f88..adaa606 100644
     if (indexed)
        dzn_cmd_buffer_update_ibview(cmdbuf);
  
++#ifdef VITOX_UWP
++   /* Vitox 0.0.24.84 (TITLE-SPECIFIC WORKAROUND): a pipeline of a skipped shader pair is never applied - no PSO create or
++    * SetPipelineState - and its draw is not issued. Dirty bits stay set, so the next normal draw applies its own state. */
++#if 0 /* disabled after 0.0.24.87: skipping only moved the XBSC crash to the next new pipeline */
++   if (vitox_pso_pipeline_skipped((struct dzn_graphics_pipeline *)cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline))
++      return false;
++#endif
++   /* Vitox 0.0.24.81: DIAGNOSTIC draw-time IA state, logging only (see vitox_draw_state_log) */
++   const struct dzn_graphics_pipeline *vitox_gfx =
++      (const struct dzn_graphics_pipeline *)cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
++   unsigned vitox_strides[8] = { 0 };
++   const unsigned vitox_vb_count = vitox_gfx ? MIN2(vitox_gfx->vb.count, 8) : 0;
++   for (unsigned i = 0; i < vitox_vb_count; i++)
++      vitox_strides[i] = cmdbuf->state.vb.views[i].StrideInBytes;
++#define VITOX_DRAW_LOG(stage) \
++   vitox_draw_state_log(stage, vitox_gfx, vitox_gfx ? (const void *)vitox_gfx->base.state : NULL, vitox_gfx ? (int)vitox_gfx->ia.topology : -1, \
++                        vitox_vb_count, vitox_strides, (int)cmdbuf->state.ib.view.Format, indexed)
++   VITOX_DRAW_LOG("pre-pipeline");
++#endif
     dzn_cmd_buffer_update_pipeline(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS);
 +#ifdef VITOX_UWP
++   VITOX_DRAW_LOG("post-pipeline");
 +   {
 +      static int vitox_draws_logged;
 +      const struct dzn_pipeline *bound = cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
@@ -148,7 +383,9 @@ index fd85f88..adaa606 100644
 +      }
 +      /* DIAGNOSTIC CONTAINMENT (M7B.1, not a behavioural fix): no ID3D12PipelineState was applied, so this draw is not
 +       * issued to D3D12 (it would dereference the NULL pipeline below). Counted; the Vitox probe stops rendering on it. */
-+      if (!cmdbuf->state.pipeline) {
++      /* 0.0.24.92: also when the bound pipeline's own state is NULL (a failed variant PSO): update_pipeline then sets
++       * cmdbuf->state.pipeline but applies no state (see the guard there), and the draw would crash in the driver */
++      if (!cmdbuf->state.pipeline || !bound || !bound->state) {
 +         const long n = InterlockedIncrement(&vitox_dzn_pso_failures);
 +         if (n <= 4) {
 +            fprintf(stderr, "[vitox-pso] DIAGNOSTIC CONTAINMENT: draw #%ld skipped - no D3D12 pipeline state applied (vitox_dzn_pso_failures=%ld)\n", n, n);
@@ -161,15 +398,19 @@ index fd85f88..adaa606 100644
     dzn_cmd_buffer_update_heaps(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS);
     dzn_cmd_buffer_update_sysvals(cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS);
     dzn_cmd_buffer_update_viewports(cmdbuf);
-@@ -3749,6 +3810,7 @@ dzn_cmd_buffer_prepare_draw(struct dzn_cmd_buffer *cmdbuf, bool indexed)
+@@ -3749,6 +3896,11 @@ dzn_cmd_buffer_prepare_draw(struct dzn_cmd_buffer *cmdbuf, bool indexed)
     /* Reset the dirty states */
     cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty &= DZN_CMD_BINDPOINT_DIRTY_HEAPS;
     cmdbuf->state.dirty = 0;
++#ifdef VITOX_UWP
++   VITOX_DRAW_LOG("prepared");
++#undef VITOX_DRAW_LOG
++#endif
 +   return true;
  }
  
  static uint32_t
-@@ -4085,7 +4147,7 @@ dzn_cmd_buffer_indirect_draw(struct dzn_cmd_buffer *cmdbuf,
+@@ -4085,7 +4237,7 @@ dzn_cmd_buffer_indirect_draw(struct dzn_cmd_buffer *cmdbuf,
        cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
           DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
  
@@ -178,7 +419,7 @@ index fd85f88..adaa606 100644
  
        ID3D12GraphicsCommandList1_ExecuteIndirect(cmdbuf->cmdlist, cmdsig,
                                                   max_draw_count,
-@@ -5300,7 +5362,7 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -5300,7 +5452,7 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
           cmdbuf->state.sysvals.gfx.view_index = view;
           cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
              DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
@@ -187,7 +428,7 @@ index fd85f88..adaa606 100644
           ID3D12GraphicsCommandList1_DrawIndexedInstanced(cmdbuf->cmdlist, vertexCount, instanceCount, 0,
                                                  firstVertex, firstInstance);
        }
-@@ -5316,7 +5378,7 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
+@@ -5316,7 +5468,7 @@ dzn_CmdDraw(VkCommandBuffer commandBuffer,
           cmdbuf->state.sysvals.gfx.view_index = view;
           cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
              DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
@@ -196,7 +437,7 @@ index fd85f88..adaa606 100644
           ID3D12GraphicsCommandList1_DrawInstanced(cmdbuf->cmdlist, vertexCount, instanceCount,
                                            firstVertex, firstInstance);
        }
-@@ -5394,7 +5456,7 @@ dzn_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+@@ -5394,7 +5546,7 @@ dzn_CmdDrawIndexed(VkCommandBuffer commandBuffer,
        cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
           DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
  
@@ -205,10 +446,10 @@ index fd85f88..adaa606 100644
        ID3D12GraphicsCommandList1_DrawIndexedInstanced(cmdbuf->cmdlist, indexCount, instanceCount, firstIndex,
                                              vertexOffset, firstInstance);
     }
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_descriptor_set.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_descriptor_set.c
+diff --git a/src/microsoft/vulkan/dzn_descriptor_set.c b/src/microsoft/vulkan/dzn_descriptor_set.c
 index c8821c9..d0a39cd 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_descriptor_set.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_descriptor_set.c
+--- a/src/microsoft/vulkan/dzn_descriptor_set.c
++++ b/src/microsoft/vulkan/dzn_descriptor_set.c
 @@ -938,9 +938,13 @@ dzn_descriptor_heap_init(struct dzn_descriptor_heap *heap,
                 D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     };
@@ -226,10 +467,10 @@ index c8821c9..d0a39cd 100644
        return vk_error(device,
                        shader_visible ?
                        VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY);
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_device.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_device.c
-index 4a4dde5..f99044e 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_device.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_device.c
+diff --git a/src/microsoft/vulkan/dzn_device.c b/src/microsoft/vulkan/dzn_device.c
+index 4a4dde5..cb3f02c 100644
+--- a/src/microsoft/vulkan/dzn_device.c
++++ b/src/microsoft/vulkan/dzn_device.c
 @@ -22,6 +22,7 @@
   */
  
@@ -238,7 +479,50 @@ index 4a4dde5..f99044e 100644
  
  #include "vk_alloc.h"
  #include "vk_common_entrypoints.h"
-@@ -1823,6 +1824,7 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
+@@ -361,6 +362,14 @@ dzn_physical_device_init_uuids(struct dzn_physical_device *pdev)
+     */
+    _mesa_blake3_init(&blake3_ctx);
+    _mesa_blake3_update(&blake3_ctx,  mesa_version, strlen(mesa_version));
++#ifdef VITOX_UWP
++   /* Vitox 0.0.24.113: a rebuilt DLL must not reuse DXIL cached by an older build (the module file time used below is
++    * not a reliable build identity inside the package), so each build salts the pipeline-cache UUID */
++   {
++      static const char vitox_salt[] = "vitox-dzn " __DATE__ " " __TIME__;
++      _mesa_blake3_update(&blake3_ctx, vitox_salt, strlen(vitox_salt));
++   }
++#endif
+    disk_cache_get_function_identifier(dzn_physical_device_init_uuids, &blake3_ctx);
+    _mesa_blake3_update(&blake3_ctx, &pdev->options,
+       offsetof(struct dzn_physical_device, options21) + sizeof(pdev->options21) -
+@@ -1163,6 +1172,27 @@ dzn_physical_device_create(struct vk_instance *instance,
+       pdev->dev12 = NULL;
+    if (FAILED(ID3D12Device1_QueryInterface(pdev->dev, &IID_ID3D12Device13, (void **)&pdev->dev13)))
+       pdev->dev13 = NULL;
++#if 0 /* Vitox 0.0.24.86 EXPERIMENT, disabled in .87 (no effect on the XBSC crash): clear + disable the driver shader caches (dev-mode only API).
++                  * Freeze/crash points move earlier run by run within one console boot; test whether cached
++                  * XBSC state is what carries over. */
++   {
++      ID3D12Device9 *dev9 = NULL;
++      if (SUCCEEDED(ID3D12Device1_QueryInterface(pdev->dev, &IID_ID3D12Device9, (void **)&dev9))) {
++         const D3D12_SHADER_CACHE_KIND_FLAGS kinds =
++            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER |
++            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS |
++            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
++         HRESULT clear_hr = ID3D12Device9_ShaderCacheControl(dev9, kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_CLEAR);
++         HRESULT disable_hr = ID3D12Device9_ShaderCacheControl(dev9, kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE);
++         fprintf(stderr, "[vitox-cache] ShaderCacheControl kinds=0x%x clear=0x%08lx disable=0x%08lx\n",
++                 (unsigned)kinds, (unsigned long)clear_hr, (unsigned long)disable_hr);
++         ID3D12Device9_Release(dev9);
++      } else {
++         fprintf(stderr, "[vitox-cache] ID3D12Device9 unavailable\n");
++      }
++      fflush(stderr);
++   }
++#endif
+    dzn_physical_device_cache_caps(pdev);
+    dzn_physical_device_init_memory(pdev);
+    dzn_physical_device_init_uuids(pdev);
+@@ -1823,6 +1853,7 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
        }
     }
  
@@ -246,7 +530,7 @@ index 4a4dde5..f99044e 100644
     if (instance->debug_flags & DZN_DEBUG_REDIRECTS) {
        char home[MAX_PATH], path[MAX_PATH];
        if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_PROFILE, NULL, 0, home))) {
-@@ -1832,6 +1834,7 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
+@@ -1832,6 +1863,7 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
           freopen(path, "w", stdout);
        }
     }
@@ -254,7 +538,7 @@ index 4a4dde5..f99044e 100644
  #endif
  
     bool missing_validator = false;
-@@ -2066,6 +2069,14 @@ dzn_queue_submit(struct vk_queue *q,
+@@ -2066,6 +2098,14 @@ dzn_queue_submit(struct vk_queue *q,
     }
  
     ID3D12CommandQueue_ExecuteCommandLists(queue->cmdqueue, info->command_buffer_count, cmdlists);
@@ -269,7 +553,7 @@ index 4a4dde5..f99044e 100644
  
     for (uint32_t i = 0; i < info->command_buffer_count; i++) {
        struct dzn_cmd_buffer* cmd_buffer =
-@@ -2496,6 +2507,9 @@ dzn_device_create_root_sig(struct dzn_device *device,
+@@ -2496,6 +2536,9 @@ dzn_device_create_root_sig(struct dzn_device *device,
                                       &IID_ID3D12RootSignature,
                                       (void **)&root_sig);
     ID3D10Blob_Release(sig);
@@ -279,21 +563,613 @@ index 4a4dde5..f99044e 100644
     return root_sig;
  }
  
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_pipeline.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_pipeline.c
-index 65ccc0e..467139d 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_pipeline.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_pipeline.c
-@@ -39,6 +39,9 @@
+diff --git a/src/microsoft/vulkan/dzn_image.c b/src/microsoft/vulkan/dzn_image.c
+index b67d131..054efbc 100644
+--- a/src/microsoft/vulkan/dzn_image.c
++++ b/src/microsoft/vulkan/dzn_image.c
+@@ -198,6 +198,21 @@ dzn_image_create(struct dzn_device *device,
+       image->desc.MipLevels = pCreateInfo->mipLevels;
+       image->desc.SampleDesc.Count = pCreateInfo->samples;
+       image->desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++#ifdef VITOX_UWP /* Vitox 0.0.24.105 DIAGNOSTIC (Catherine FB text boxes): each distinct VkFormat -> DXGI mapping, once */
++      {
++         static uint32_t seen[64];
++         static unsigned nseen;
++         bool dup = false;
++         for (unsigned i = 0; i < nseen; i++)
++            dup |= seen[i] == (uint32_t)pCreateInfo->format;
++         if (!dup && nseen < ARRAY_SIZE(seen)) {
++            seen[nseen++] = (uint32_t)pCreateInfo->format;
++            fprintf(stderr, "[vitox-fmt] image VkFormat %d -> DXGI %d (usage 0x%x, %ux%u, support_a4b4g4r4=%d)\n", (int)pCreateInfo->format,
++                    (int)image->desc.Format, (unsigned)usage, image->vk.extent.width, image->vk.extent.height, pdev->support_a4b4g4r4);
++            fflush(stderr);
++         }
++      }
++#endif
+       image->valid_access |= D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+          D3D12_BARRIER_ACCESS_SHADER_RESOURCE |
+          (pCreateInfo->samples > 1 ? D3D12_BARRIER_ACCESS_RESOLVE_SOURCE : 0);
+@@ -1044,7 +1059,14 @@ dzn_image_view_prepare_srv_desc(struct dzn_image_view *iview)
+          for (uint32_t i = 0; i < ARRAY_SIZE(swz); i++)
+             swz[i] = bgra4_remap[swz[i]];
+       }
++#ifdef VITOX_UWP
++   /* Vitox 0.0.24.117: only a STENCIL-ONLY view gets the stencil plane (plane_slice above; the format then has stencil
++    * in G). A depth+stencil view gets the depth-plane format (R32_FLOAT_X8X24: depth in R), so swapping R/G there made
++    * depth samples read G = 0 (Gravity Rush: its 1024x1024 shadow map read as depth 0, environment fully shadowed). */
++   } else if (plane_slice == 1) {
++#else
+    } else if (iview->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
++#endif
+       /* D3D puts stencil in G, not R. Requests for R should be routed to G and vice versa. */
+       for (uint32_t i = 0; i < ARRAY_SIZE(swz); i++) {
+          if (swz[i] == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0)
+@@ -1060,6 +1082,23 @@ dzn_image_view_prepare_srv_desc(struct dzn_image_view *iview)
+             swz[i] = D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+       }
+    }
++#ifdef VITOX_UWP /* Vitox 0.0.24.105 DIAGNOSTIC: each distinct (view VkFormat, Vulkan swizzle) -> final D3D12 SRV mapping, once */
++   {
++      static uint64_t seen[128];
++      static unsigned nseen;
++      const uint64_t key = (uint64_t)iview->vk.view_format << 32 | (uint32_t)iview->vk.swizzle.r << 24 | (uint32_t)iview->vk.swizzle.g << 16 |
++                           (uint32_t)iview->vk.swizzle.b << 8 | (uint32_t)iview->vk.swizzle.a;
++      bool dup = false;
++      for (unsigned i = 0; i < nseen; i++)
++         dup |= seen[i] == key;
++      if (!dup && nseen < ARRAY_SIZE(seen)) {
++         seen[nseen++] = key;
++         fprintf(stderr, "[vitox-fmt] srv view VkFormat %d (DXGI %d) vk swizzle %d,%d,%d,%d -> d3d12 %d,%d,%d,%d\n", (int)iview->vk.view_format,
++                 (int)iview->srv_desc.Format, iview->vk.swizzle.r, iview->vk.swizzle.g, iview->vk.swizzle.b, iview->vk.swizzle.a, swz[0], swz[1], swz[2], swz[3]);
++         fflush(stderr);
++      }
++   }
++#endif
+ 
+    iview->srv_desc.Shader4ComponentMapping =
+       D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(swz[0], swz[1], swz[2], swz[3]);
+diff --git a/src/microsoft/vulkan/dzn_pipeline.c b/src/microsoft/vulkan/dzn_pipeline.c
+index 65ccc0e..f2c1e61 100644
+--- a/src/microsoft/vulkan/dzn_pipeline.c
++++ b/src/microsoft/vulkan/dzn_pipeline.c
+@@ -39,6 +39,14 @@
  #include "vk_pipeline_cache.h"
  
  #include "util/u_debug.h"
 +#ifdef VITOX_UWP
 +#include "vitox_pso_diag.h" /* Vitox M7B.1: logging-only PSO diagnostics */
++/* Vitox 0.0.24.173 (stutter, option 1): pipeline pre-warm support. The app (Vita3K's pipeline cache) records each D3D12
++ * variant (dynamic stencil masks / depth bias) a pipeline needed at draw time through this callback, and rebuilds them at
++ * boot with vitox_dzn_prebuild_variant() before the pipeline is first used. Keys are passed as opaque bytes. */
++typedef void (*vitox_variant_cb_t)(uint64_t pipeline, const void *key, uint32_t size);
++static vitox_variant_cb_t vitox_variant_cb;
 +#endif
  
  #define d3d12_pipeline_state_stream_new_desc(__stream, __maxstreamsz, __id, __type, __desc) \
     __type *__desc; \
-@@ -420,11 +423,18 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+@@ -408,6 +416,521 @@ enum dxil_shader_model
+    return ((pdev->shader_model & 0xf0) << 12) | (pdev->shader_model & 0xf);
+ }
+ 
++#ifdef VITOX_UWP
++/* ---- Vitox 0.0.24.100 (M9A.9 DIAGNOSTIC, Catherine FB): NIR bisect of the PS the Xbox shader compiler crashes on ----
++ * 0.0.24.99 showed that PS c86042a0 alone crashes XBSC (any VS, any DS/RT state). When that exact DXIL is produced, the
++ * PS is compiled AGAIN from a NIR clone in which the defs of eligible instructions [lo, hi) (ALU / tex / intrinsic, in
++ * program order) are replaced by zero, then DCE + constant folding. The pipeline gets that variant instead. Progress in
++ * %VITOX_LOCALSTATE%\xbsc_nir.txt: "test lo hi" before, "ok lo hi" when its PSO returns (no crash), "crash lo hi" for a
++ * test that has no "ok" on the next launch. Binary search: zeroing [L,H) avoids the crash (verified first for the whole
++ * shader); test [L,M), then [M,H); stop at one instruction or when both halves are needed. */
++static const char *const vitox_nb_target = "c86042a0a66b1a130d16ea30d5ba5cc99786f3a8f55d8e988108ee052331481e";
++static const void *vitox_nb_ps; /* the variant's DXIL buffer while a test is pending */
++static bool vitox_nb_uncached;  /* the pipeline being compiled holds that variant: skip its pipeline-cache entry */
++static int vitox_nb_lo, vitox_nb_hi;
++
++static bool
++vitox_nb_eligible(const nir_instr *instr)
++{
++   return (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_tex || instr->type == nir_instr_type_intrinsic) &&
++          nir_instr_def((nir_instr *)instr);
++}
++
++/* 0.0.24.102: fold Vita3K's fp16 register round trips f2f32(unpack_32_2x16(pack_half_2x16_split(a, b)).x|.y) -> a|b
++ * (fp32 throughout, no fp16 rounding). inputs_only: only packs whose sources are shader-input loads. Returns the count. */
++static nir_alu_instr *
++vitox_src_alu(nir_src src)
++{
++   nir_instr *p = nir_def_instr(src.ssa);
++   return p->type == nir_instr_type_alu ? nir_instr_as_alu(p) : NULL;
++}
++
++/* 0.0.24.108: f32 -> f16 -> f32 rounding in plain 32-bit ALU ops (no legacyF32ToF16 / legacyF16ToF32: the Xbox shader
++ * compiler still crashed on Catherine FB with one legacy pair per value in 0.0.24.107). Round to nearest even:
++ *   normal range (|x| >= 2^-14): drop 13 mantissa bits with RTNE on the bit pattern;
++ *   subnormal half range (|x| < 2^-14): round_even(x * 2^24) * 2^-24 (both scalings are exact);
++ *   |result| > 65504 -> +-inf; inf and NaN pass through unchanged. */
++static nir_def *
++vitox_f16_round(nir_builder *b, nir_def *x)
++{
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff);
++   nir_def *sign = nir_iand_imm(b, x, 0x80000000);
++   nir_def *lsb = nir_iand_imm(b, nir_ushr_imm(b, x, 13), 1);
++   nir_def *normal = nir_iand_imm(b, nir_iadd(b, nir_iadd_imm(b, x, 0xfff), lsb), 0xffffe000);
++   nir_def *sub = nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, x, 16777216.0)), 1.0 / 16777216.0);
++   nir_def *r = nir_bcsel(b, nir_ult(b, mag, nir_imm_int(b, 0x38800000)), sub, normal);
++   nir_def *inf = nir_ior_imm(b, sign, 0x7f800000);
++   r = nir_bcsel(b, nir_uge(b, nir_iand_imm(b, r, 0x7fffffff), nir_imm_int(b, 0x477fe001)), inf, r); /* > 65504 */
++   return nir_bcsel(b, nir_uge(b, mag, nir_imm_int(b, 0x7f800000)), x, r);
++}
++
++static int
++vitox_fold_half_roundtrips(nir_shader *s, bool inputs_only)
++{
++   int n = 0;
++   nir_foreach_function_impl(impl, s) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *cvt = nir_instr_as_alu(instr);
++            if (cvt->op != nir_op_f2f32 || cvt->def.num_components != 1)
++               continue;
++            nir_alu_instr *unp = vitox_src_alu(cvt->src[0].src);
++            if (!unp || unp->op != nir_op_unpack_32_2x16)
++               continue;
++            nir_alu_instr *pk = vitox_src_alu(unp->src[0].src);
++            if (!pk || pk->op != nir_op_pack_half_2x16_split)
++               continue;
++            const unsigned half = cvt->src[0].swizzle[0]; /* 0 = low half = pack src0, 1 = high half = pack src1 */
++            if (half > 1)
++               continue;
++            if (inputs_only) {
++               nir_instr *p = nir_def_instr(pk->src[half].src.ssa);
++               if (p->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(p)->intrinsic != nir_intrinsic_load_deref)
++                  continue;
++            }
++            b.cursor = nir_before_instr(instr);
++            nir_def *v = nir_ssa_for_alu_src(&b, pk, half);
++            if (v->bit_size != 32 || v->num_components != 1)
++               continue;
++            /* 0.0.24.107: keep the fp16 rounding (the plain fold broke Gravity Rush skinning: e.g. 2.9999 no longer
++             * rounds to 3.0 before a float -> index conversion). pack_half_2x16_split(v, 0) is emitted as ONE
++             * legacyF32ToF16 (no shl/or: nir_to_dxil skips a constant-0 high half) and unpack_half_x_dxil as ONE
++             * legacyF16ToF32, so each value gets exactly the round trip it had, without the two-halves packed word. */
++            nir_def *r = vitox_f16_round(&b, v); /* 0.0.24.108: was unpack_half_x_dxil(pack_half_2x16_split(v, 0)) */
++            nir_def_rewrite_uses(&cvt->def, r);
++            n++;
++         }
++      }
++      nir_progress(n > 0, impl, nir_metadata_none);
++   }
++   bool progress;
++   do {
++      progress = false;
++      progress |= nir_opt_copy_prop(s);
++      progress |= nir_opt_constant_folding(s);
++      progress |= nir_opt_dce(s);
++   } while (progress);
++   return n;
++}
++
++/* 0.0.24.193 XBOX FIX: f32 -> fp16 bits (low 16 bits of the result) in plain 32-bit ALU ops, round to nearest even
++ * (vitox_f16_round), subnormals exact, overflow -> inf, NaN -> quiet NaN. */
++static nir_def *
++vitox_f32_to_half_bits(nir_builder *b, nir_def *x)
++{
++   nir_def *r = vitox_f16_round(b, x);
++   nir_def *sign = nir_ushr_imm(b, nir_iand_imm(b, r, 0x80000000), 16);
++   nir_def *mag = nir_iand_imm(b, r, 0x7fffffff);
++   nir_def *normal = nir_iadd_imm(b, nir_ushr_imm(b, mag, 13), -(112 << 10));
++   nir_def *sub = nir_f2u32(b, nir_fmul_imm(b, mag, 16777216.0)); /* exact: r is a multiple of 2^-24 here */
++   nir_def *special = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, mag, 0x7fffff), 0), nir_imm_int(b, 0x7e00),
++                                nir_imm_int(b, 0x7c00));
++   nir_def *res = nir_bcsel(b, nir_ult(b, mag, nir_imm_int(b, 0x38800000)), sub, normal);
++   res = nir_bcsel(b, nir_uge(b, mag, nir_imm_int(b, 0x7f800000)), special, res);
++   return nir_ior(b, sign, res);
++}
++
++
++/* 0.0.24.194: the 32-bit source of a 32 -> 16 float conversion (f2f16 / f2f16_rtne / f2f16_rtz / f2fmp), else NULL */
++static nir_def *
++vitox_half_conv_src(nir_builder *b, nir_def *d)
++{
++   nir_instr *p = nir_def_instr(d);
++   if (p->type != nir_instr_type_alu || d->num_components != 1 || d->bit_size != 16)
++      return NULL;
++   nir_alu_instr *c = nir_instr_as_alu(p);
++   if (c->op != nir_op_f2f16 && c->op != nir_op_f2f16_rtne && c->op != nir_op_f2f16_rtz && c->op != nir_op_f2fmp)
++      return NULL;
++   nir_def *x = nir_ssa_for_alu_src(b, c, 0);
++   return x->bit_size == 32 && x->num_components == 1 ? x : NULL;
++}
++
++/* 0.0.24.193 XBOX FIX (pixel shaders): a pack_half_2x16(_split) that is not part of an fp16 round trip (so
++ * vitox_fold_half_roundtrips leaves it) is lowered by nir_to_dxil to f2f16 + u2u32: a native 16-bit half type, so the
++ * DXIL declares NativeLowPrecision and CreatePipelineState fails with E_INVALIDARG on the Xbox (Native16Bit=0).
++ * Gravity Rush's character pipelines were all dropped this way (invisible characters, only the outline hull drawn). */
++static int
++vitox_lower_pack_half(nir_shader *s)
++{
++   int n = 0;
++   nir_foreach_function_impl(impl, s) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->def.num_components != 1 || alu->def.bit_size != 32)
++               continue;
++            b.cursor = nir_before_instr(instr);
++            nir_def *lo = NULL, *hi = NULL;
++            if (alu->op == nir_op_pack_half_2x16_split) {
++               lo = nir_ssa_for_alu_src(&b, alu, 0);
++               hi = nir_ssa_for_alu_src(&b, alu, 1);
++            } else if (alu->op == nir_op_pack_half_2x16) {
++               nir_def *v = nir_ssa_for_alu_src(&b, alu, 0);
++               if (v->num_components != 2)
++                  continue;
++               lo = nir_channel(&b, v, 0);
++               hi = nir_channel(&b, v, 1);
++            } else if (alu->op == nir_op_u2u32) {
++               /* 0.0.24.194: u2u32(f2f16(x)) = the fp16 bits of x (mediump f2fmp too) */
++               nir_def *x = vitox_half_conv_src(&b, alu->src[0].src.ssa);
++               if (!x || alu->src[0].swizzle[0] != 0)
++                  continue;
++               nir_def_rewrite_uses(&alu->def, vitox_f32_to_half_bits(&b, x));
++               n++;
++               continue;
++            } else if (alu->op == nir_op_pack_32_2x16_split) {
++               lo = vitox_half_conv_src(&b, alu->src[0].src.ssa);
++               hi = vitox_half_conv_src(&b, alu->src[1].src.ssa);
++               if (!lo || !hi || alu->src[0].swizzle[0] != 0 || alu->src[1].swizzle[0] != 0)
++                  continue;
++            } else {
++               continue;
++            }
++            if (lo->bit_size != 32 || hi->bit_size != 32 || lo->num_components != 1 || hi->num_components != 1)
++               continue;
++            nir_def *r = nir_ior(&b, vitox_f32_to_half_bits(&b, lo), nir_ishl_imm(&b, vitox_f32_to_half_bits(&b, hi), 16));
++            nir_def_rewrite_uses(&alu->def, r);
++            n++;
++         }
++      }
++      nir_progress(n > 0, impl, nir_metadata_none);
++   }
++   if (n) {
++      bool progress;
++      do {
++         progress = false;
++         progress |= nir_opt_copy_prop(s);
++         progress |= nir_opt_dce(s);
++      } while (progress);
++   }
++   return n;
++}
++
++/* 0.0.24.113: fp16 bits (low 16 bits of a 32-bit value) -> fp32 in plain 32-bit ALU ops, exact for every input:
++ *   normal: sign | (exp + 112) << 23 | mant << 13;  zero/subnormal: sign | float(mant) * 2^-24 (exact);
++ *   inf/NaN: sign | 0x7f800000 | mant << 13. */
++static nir_def *
++vitox_half_bits_to_f32(nir_builder *b, nir_def *h)
++{
++   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16);
++   nir_def *e = nir_iand_imm(b, nir_ushr_imm(b, h, 10), 0x1f);
++   nir_def *m = nir_iand_imm(b, h, 0x3ff);
++   nir_def *normal = nir_ior(b, sign, nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, e, 112), 23), nir_ishl_imm(b, m, 13)));
++   nir_def *sub = nir_ior(b, sign, nir_fmul_imm(b, nir_u2f32(b, m), 1.0 / 16777216.0));
++   nir_def *special = nir_ior(b, sign, nir_ior_imm(b, nir_ishl_imm(b, m, 13), 0x7f800000));
++   return nir_bcsel(b, nir_ieq_imm(b, e, 0), sub, nir_bcsel(b, nir_ieq_imm(b, e, 31), special, normal));
++}
++
++/* 0.0.24.113 XBOX WORKAROUND (vertex shaders): no legacyF16ToF32 for the Xbox shader compiler. Gravity Rush's huge
++ * vertex shaders (44-67 KB, 97-145 branches) unpack fp16 data with it and draw flickering spikes, although the vertex
++ * and index data reaching the GPU were verified intact (0.0.24.112 evidence, 1.2M draws). unpack_half_2x16 and
++ * f2f32 of a 16-bit value (both become legacyF16ToF32 in nir_to_dxil) are rewritten to vitox_half_bits_to_f32. */
++static int
++vitox_lower_half_to_f32(nir_shader *s)
++{
++   int n = 0;
++   nir_foreach_function_impl(impl, s) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_alu)
++               continue;
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            b.cursor = nir_before_instr(instr);
++            nir_def *r = NULL;
++            if (alu->op == nir_op_unpack_half_2x16) {
++               nir_def *v = nir_ssa_for_alu_src(&b, alu, 0);
++               if (v->bit_size != 32 || v->num_components != 1)
++                  continue;
++               r = nir_vec2(&b, vitox_half_bits_to_f32(&b, nir_iand_imm(&b, v, 0xffff)),
++                            vitox_half_bits_to_f32(&b, nir_ushr_imm(&b, v, 16)));
++            } else if (alu->op == nir_op_f2f32 && nir_src_bit_size(alu->src[0].src) == 16) {
++               nir_def *v = nir_ssa_for_alu_src(&b, alu, 0);
++               r = vitox_half_bits_to_f32(&b, nir_u2u32(&b, v));
++            } else {
++               continue;
++            }
++            nir_def_rewrite_uses(&alu->def, r);
++            n++;
++         }
++      }
++      nir_progress(n > 0, impl, nir_metadata_none);
++   }
++   if (n)
++      nir_opt_dce(s);
++   return n;
++}
++
++/* count eligible instructions; zero [lo, hi) when apply; print [lo, hi) when print */
++static int
++vitox_nb_walk(nir_shader *s, int lo, int hi, bool apply, bool print)
++{
++   int idx = 0;
++   nir_foreach_function_impl(impl, s) {
++      bool changed = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (!vitox_nb_eligible(instr))
++               continue;
++            if (idx >= lo && idx < hi) {
++               if (print) {
++                  fprintf(stderr, "[vitox-nirb]   #%d ", idx);
++                  nir_print_instr(instr, stderr);
++                  fprintf(stderr, "\n");
++               }
++               if (apply) {
++                  nir_def *def = nir_instr_def(instr);
++                  nir_builder b = nir_builder_at(nir_after_instr(instr));
++                  nir_def_rewrite_uses(def, nir_imm_zero(&b, def->num_components, def->bit_size));
++                  changed = true;
++               }
++            }
++            idx++;
++         }
++      }
++      nir_progress(changed, impl, nir_metadata_none);
++   }
++   if (apply) {
++      bool progress;
++      do {
++         progress = false;
++         progress |= nir_opt_copy_prop(s);
++         progress |= nir_opt_constant_folding(s);
++         progress |= nir_opt_dce(s);
++      } while (progress);
++   }
++   return idx;
++}
++
++static int
++vitox_nb_result(const int *tlo, const int *thi, const int *res, int nt, int a, int b)
++{
++   int r = -1;
++   for (int i = 0; i < nt; i++)
++      if (tlo[i] == a && thi[i] == b)
++         r = res[i];
++   return r;
++}
++
++/* replay the history to the next test; false when the search is over (result logged) */
++static bool
++vitox_nb_next(HANDLE f, int n, int *lo, int *hi)
++{
++   int tlo[64], thi[64], res[64], nt = 0, pend_lo = -1, pend_hi = -1;
++   char text[16384];
++   DWORD got = 0;
++   SetFilePointer(f, 0, NULL, FILE_BEGIN);
++   if (ReadFile(f, text, sizeof(text) - 1, &got, NULL)) {
++      text[got] = 0;
++      for (char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
++         int a, b;
++         if (sscanf_s(l, "test %d %d", &a, &b) == 2)
++            pend_lo = a, pend_hi = b;
++         else if (nt < 64 && sscanf_s(l, "ok %d %d", &a, &b) == 2)
++            tlo[nt] = a, thi[nt] = b, res[nt++] = 0, pend_lo = -1;
++         else if (nt < 64 && sscanf_s(l, "crash %d %d", &a, &b) == 2)
++            tlo[nt] = a, thi[nt] = b, res[nt++] = 1, pend_lo = -1;
++      }
++   }
++   char line[200];
++   if (pend_lo >= 0 && nt < 64) { /* the previous launch began a test and never saw its PSO return */
++      snprintf(line, sizeof(line), "crash %d %d\n", pend_lo, pend_hi);
++      vitox_xbsc_write(f, line);
++      tlo[nt] = pend_lo, thi[nt] = pend_hi, res[nt++] = 1;
++   }
++#define RESULT(a, b) vitox_nb_result(tlo, thi, res, nt, (a), (b))
++   /* 0.0.24.101: once the search is DONE (it found #0 = the load of v_TexCoord9), single-instruction follow-ups:
++    * #26/#27 = pack_half_2x16_split of TexCoord9.xy / .zw, #140 = unpack of the .zw pack (-> .w normalize chain),
++    * #212 = unpack of the .xy pack (-> reflection-map coordinate *0.5+0.5) */
++   if (got && strstr(text, "DONE:")) {
++      /* 0.0.24.102: + 1000 = fold every fp16 round trip of the PS, 1001 = only those fed by shader inputs (not zeroing) */
++      static const int plan[][2] = { { 26, 27 }, { 27, 28 }, { 140, 141 }, { 212, 213 }, { 1000, 1001 }, { 1001, 1002 } };
++      for (unsigned i = 0; i < ARRAY_SIZE(plan); i++)
++         if (RESULT(plan[i][0], plan[i][1]) < 0) {
++            *lo = plan[i][0], *hi = plan[i][1];
++            return true;
++         }
++      vitox_xbsc_write(f, "PLAN DONE:");
++      for (unsigned i = 0; i < ARRAY_SIZE(plan); i++) {
++         snprintf(line, sizeof(line), " #%d=%s", plan[i][0], RESULT(plan[i][0], plan[i][1]) ? "crash" : "ok");
++         vitox_xbsc_write(f, line);
++      }
++      vitox_xbsc_write(f, "\n");
++      *lo = 26, *hi = 28;
++      return false;
++   }
++   int r = RESULT(0, n);
++   if (r < 0) { *lo = 0, *hi = n; return true; }
++   if (r == 1) { vitox_xbsc_write(f, "DONE: zeroing the whole shader still crashes - not an instruction-level trigger\n"); return false; }
++   int L = 0, H = n;
++   while (H - L > 1) {
++      const int M = (L + H) / 2;
++      r = RESULT(L, M);
++      if (r < 0) { *lo = L, *hi = M; return true; }
++      if (r == 0) { H = M; continue; }
++      r = RESULT(M, H);
++      if (r < 0) { *lo = M, *hi = H; return true; }
++      if (r == 0) { L = M; continue; }
++      snprintf(line, sizeof(line), "DONE: both halves of [%d,%d) are needed (interaction); listing them\n", L, H);
++      vitox_xbsc_write(f, line);
++      *lo = L, *hi = H;
++      return false;
++   }
++#undef RESULT
++   snprintf(line, sizeof(line), "DONE: zeroing instruction #%d alone avoids the crash\n", L);
++   vitox_xbsc_write(f, line);
++   *lo = L, *hi = H;
++   return false;
++}
++
++static void
++vitox_nir_bisect(struct dzn_device *device, nir_shader *clone, const struct nir_to_dxil_options *opts, D3D12_SHADER_BYTECODE *slot)
++{
++   struct dzn_instance *instance = container_of(device->vk.physical->instance, struct dzn_instance, vk);
++   char sha[65];
++   vitox_sha256(slot->pShaderBytecode, slot->BytecodeLength, sha);
++   if (strcmp(sha, vitox_nb_target))
++      return;
++   HANDLE f = vitox_xbsc_open(L"xbsc_nir.txt");
++   if (f == INVALID_HANDLE_VALUE)
++      return;
++   const int n = vitox_nb_walk(clone, 0, 0, false, false);
++   int lo, hi;
++   char line[200];
++   if (!vitox_nb_next(f, n, &lo, &hi)) {
++      fprintf(stderr, "[vitox-nirb] result range [%d,%d) of %d eligible instructions:\n", lo, hi, n);
++      vitox_nb_walk(clone, lo, hi, false, true);
++      fprintf(stderr, "[vitox-nirb] full NIR of the target PS:\n");
++      nir_print_shader(clone, stderr);
++      fflush(stderr);
++      CloseHandle(f);
++      return;
++   }
++   snprintf(line, sizeof(line), "test %d %d (of %d)\n", lo, hi, n);
++   vitox_xbsc_write(f, line);
++   CloseHandle(f);
++   if (lo >= 1000) {
++      const int folded = vitox_fold_half_roundtrips(clone, lo == 1001);
++      fprintf(stderr, "[vitox-nirb] variant %d: folded %d fp16 round trips%s\n", lo, folded, lo == 1001 ? " (inputs only)" : "");
++   } else {
++      vitox_nb_walk(clone, lo, hi, true, false);
++   }
++   struct blob b;
++   if (!nir_to_dxil(clone, opts, NULL, &b)) {
++      fprintf(stderr, "[vitox-nirb] nir_to_dxil FAILED for the variant; the original PS is kept\n");
++      return;
++   }
++   void *data;
++   size_t size;
++   blob_finish_get_buffer(&b, &data, &size);
++   char *err = NULL;
++   if (!dxil_validate_module(instance->dxil_validator, data, size, &err)) {
++      fprintf(stderr, "[vitox-nirb] variant FAILED validation (%s); the original PS is kept\n", err ? err : "?");
++      free(data);
++      return;
++   }
++   free((void *)slot->pShaderBytecode);
++   slot->pShaderBytecode = data;
++   slot->BytecodeLength = size;
++   vitox_nb_ps = data, vitox_nb_lo = lo, vitox_nb_hi = hi;
++   fprintf(stderr, "[vitox-nirb] PS replaced by the [%d,%d) zeroed variant (%zu B)\n", lo, hi, size);
++   fflush(stderr);
++}
++
++void
++vitox_nir_bisect_pso_done(const D3D12_PIPELINE_STATE_STREAM_DESC *stream, HRESULT hr)
++{
++   if (!vitox_nb_ps)
++      return;
++   const uint8_t *p = stream->pPipelineStateSubobjectStream;
++   bool found = false;
++   for (size_t off = 0; off + sizeof(void *) + sizeof(D3D12_SHADER_BYTECODE) <= stream->SizeInBytes; off += sizeof(void *))
++      if (*(const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE *)(p + off) == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS &&
++          ((const D3D12_SHADER_BYTECODE *)(p + off + sizeof(void *)))->pShaderBytecode == vitox_nb_ps)
++         found = true;
++   if (!found)
++      return;
++   HANDLE f = vitox_xbsc_open(L"xbsc_nir.txt");
++   if (f == INVALID_HANDLE_VALUE)
++      return;
++   char line[200];
++   /* a variant whose PSO fails did not compile either: it counts as "crash" (the trigger was not avoided) */
++   snprintf(line, sizeof(line), "%s %d %d hr=0x%08lx\n", SUCCEEDED(hr) ? "ok" : "crash", vitox_nb_lo, vitox_nb_hi, (unsigned long)hr);
++   vitox_xbsc_write(f, line);
++   CloseHandle(f);
++   vitox_nb_ps = NULL;
++}
++#endif
++
++#ifdef VITOX_UWP
++/* Vitox 0.0.24.192 DIAGNOSTIC (logging only): Gravity Rush's character pixel shaders still produce DXIL with
++ * NativeLowPrecision (SFI0 0x40000) on the Xbox (Native16Bit=0) -> CreatePipelineState E_INVALIDARG -> the character
++ * draws are dropped. After nir_to_dxil, print every remaining instruction with a 16-bit source/result or a half/f16
++ * op, for the first shaders that have any. */
++#include "util/simple_mtx.h"
++static bool
++vitox_16_src(nir_src *src, void *st)
++{
++   if (nir_src_bit_size(*src) == 16)
++      *(bool *)st = true;
++   return true;
++}
++static bool
++vitox_16_def(nir_def *d, void *st)
++{
++   if (d->bit_size == 16)
++      *(bool *)st = true;
++   return true;
++}
++static void
++vitox_log_16bit(nir_shader *s, const char *when)
++{
++   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
++   static unsigned shaders;
++   simple_mtx_lock(&mtx);
++   if (shaders < 32) {
++      unsigned n = 0, total = 0;
++      nir_foreach_function_impl(impl, s) {
++         nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++               total++;
++               bool hit = false;
++               nir_foreach_src(instr, vitox_16_src, &hit);
++               nir_foreach_def(instr, vitox_16_def, &hit);
++               if (instr->type == nir_instr_type_alu) {
++                  const char *name = nir_op_infos[nir_instr_as_alu(instr)->op].name;
++                  hit |= strstr(name, "half") != NULL || strstr(name, "f16") != NULL;
++               }
++               if (!hit)
++                  continue;
++               if (n == 0)
++                  fprintf(stderr, "[vitox-16bit] ==== shader #%u stage %d: 16-bit instructions %s ====\n",
++                          shaders, (int)s->info.stage, when);
++               if (n < 60) {
++                  fprintf(stderr, "[vitox-16bit]   ");
++                  nir_print_instr(instr, stderr);
++                  fprintf(stderr, "\n");
++               }
++               n++;
++            }
++         }
++      }
++      if (n) {
++         fprintf(stderr, "[vitox-16bit] ==== shader #%u: %u of %u instructions 16-bit/half (%s) ====\n", shaders, n, total, when);
++         fflush(stderr);
++         shaders++;
++      }
++   }
++   simple_mtx_unlock(&mtx);
++}
++#endif
++
+ static VkResult
+ dzn_pipeline_compile_shader(struct dzn_device *device,
+                             nir_shader *nir,
+@@ -420,11 +943,18 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
        container_of(device->vk.physical, struct dzn_physical_device, vk);
     struct nir_to_dxil_options opts = {
        .environment = DXIL_ENVIRONMENT_VULKAN,
@@ -312,37 +1188,203 @@ index 65ccc0e..467139d 100644
        .shader_model_max = dzn_get_shader_model(pdev),
        .input_clip_size = input_clip_size,
        .advanced_texture_ops = pdev->options14.AdvancedTextureOpsSupported,
-@@ -849,6 +859,9 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
+@@ -438,6 +968,53 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if (instance->debug_flags & DZN_DEBUG_NIR)
+       nir_print_shader(nir, stderr);
++#ifdef VITOX_UWP
++   /* Vitox 0.0.24.104 XBOX WORKAROUND (every stage): the Xbox shader compiler (XBSC, newbe_xs) crashes on DXIL with
++    * Vita3K's fp16 register round trips feeding a texture coordinate (Catherine FB PS c86042a0, bisected on hardware:
++    * folding all of them compiles, folding only the input-fed ones still crashes). Fold every
++    * f2f32(unpack(pack_half_2x16_split(a, b))) to a / b: fp32 throughout, only the fp16 rounding is lost.
++    * 0.0.24.108: the rounding is kept (vitox_f16_round, exact IEEE in 32-bit ALU ops).
++    * 0.0.24.110: FRAGMENT SHADERS ONLY. With vertex shaders folded too (0.0.24.104..109), Gravity Rush's city geometry
++    * stretched across the screen even with exact rounding (the GPU's legacy f16 ops evidently differ out of range); the
++    * Catherine FB crash was bisected to a pixel shader alone. */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const int folded = vitox_fold_half_roundtrips(nir, false);
++      static unsigned long logged;
++      if (folded && logged++ < 400)
++         fprintf(stderr, "[vitox-f16fold] stage %d: folded %d fp16 round trips\n", (int)nir->info.stage, folded);
++   }
++   /* 0.0.24.113: vertex shaders get the round-trip fold too (the 0.0.24.110 note above is disproven: Gravity Rush
++    * stretched identically with vertex shaders unfolded), then every remaining fp16 -> fp32 unpack in ALU ops */
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      const int folded = vitox_fold_half_roundtrips(nir, false);
++      const int lowered = vitox_lower_half_to_f32(nir);
++      static unsigned long logged_vs;
++      if ((folded || lowered) && logged_vs++ < 400)
++         fprintf(stderr, "[vitox-f16fold] stage %d: folded %d fp16 round trips, lowered %d fp16 unpacks\n",
++                 (int)nir->info.stage, folded, lowered);
++   }
++   /* 0.0.24.122: pixel shaders too. Gravity Rush's environment pixel shaders unpack half-precision uniform words
++    * (rawBufferLoad -> legacyF16ToF32: light colours/intensities) and wrote ~0 into the HDR buffer (0.0.24.121
++    * capture: environment black even at x50 exposure while characters were lit). */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const int lowered = vitox_lower_half_to_f32(nir);
++      static unsigned long logged_ps;
++      if (lowered && logged_ps++ < 400)
++         fprintf(stderr, "[vitox-f16fold] stage %d: lowered %d fp16 unpacks\n", (int)nir->info.stage, lowered);
++   }
++   /* 0.0.24.193: then every remaining fp16 pack (see vitox_lower_pack_half) */
++   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      const int packs = vitox_lower_pack_half(nir);
++      static unsigned long logged_pk;
++      if (packs && logged_pk++ < 400)
++         fprintf(stderr, "[vitox-f16fold] stage %d: lowered %d fp16 packs\n", (int)nir->info.stage, packs);
++   }
++   /* Vitox 0.0.24.100 DIAGNOSTIC: a pre-nir_to_dxil clone of each PS for the NIR bisect (its target hash no longer occurs
++    * once the fold above runs, so it stays inert) */
++   nir_shader *vitox_clone = nir->info.stage == MESA_SHADER_FRAGMENT ? nir_shader_clone(NULL, nir) : NULL;
++   if (!pdev->options4.Native16BitShaderOpsSupported)
++      vitox_log_16bit(nir, "BEFORE nir_to_dxil"); /* Vitox 0.0.24.194 diagnostic */
++#endif
+ 
+    if (nir_to_dxil(nir, &opts, NULL, &dxil_blob)) {
+       blob_finish_get_buffer(&dxil_blob, (void **)&slot->pShaderBytecode,
+@@ -445,6 +1022,10 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+    } else {
+       result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
++#ifdef VITOX_UWP
++   if (result == VK_SUCCESS && !pdev->options4.Native16BitShaderOpsSupported)
++      vitox_log_16bit(nir, "AFTER nir_to_dxil"); /* Vitox 0.0.24.192 diagnostic */
++#endif
+ 
+    if (dxil_blob.allocated)
+       blob_finish(&dxil_blob);
+@@ -485,6 +1066,12 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+    }
+ #endif
+ 
++#ifdef VITOX_UWP /* the clone leaks on the error returns above: diagnostic build only */
++   if (vitox_clone) {
++      vitox_nir_bisect(device, vitox_clone, &opts, slot);
++      ralloc_free(vitox_clone);
++   }
++#endif
+    return VK_SUCCESS;
+ }
+ 
+@@ -849,6 +1436,10 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
  
        _mesa_blake3_init(&pipeline_hash_ctx);
        _mesa_blake3_update(&pipeline_hash_ctx, &device->bindless, sizeof(device->bindless));
 +#ifdef VITOX_UWP /* Vitox M7B.4: lower_int16 depends on this capability and changes the DXIL, so it is part of the cache key */
 +      _mesa_blake3_update(&pipeline_hash_ctx, &pdev->options4.Native16BitShaderOpsSupported, sizeof(pdev->options4.Native16BitShaderOpsSupported));
++      _mesa_blake3_update(&pipeline_hash_ctx, "vitox-dxil-0.0.24.196", 21); /* Vitox: DXIL changes (pack_half lowering) invalidate cached DXIL */
 +#endif
        _mesa_blake3_update(&pipeline_hash_ctx, attribs_hash, sizeof(attribs_hash));
        _mesa_blake3_update(&pipeline_hash_ctx, &yz_flip_mode, sizeof(yz_flip_mode));
        _mesa_blake3_update(&pipeline_hash_ctx, &y_flip_mask, sizeof(y_flip_mask));
-@@ -891,6 +904,9 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
+@@ -891,6 +1482,10 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
        if (cache) {
           _mesa_blake3_init(&nir_hash_ctx);
           _mesa_blake3_update(&nir_hash_ctx, &device->bindless, sizeof(device->bindless));
 +#ifdef VITOX_UWP /* Vitox M7B.4: lower_int16 depends on this capability and changes the DXIL, so it is part of the cache key */
 +         _mesa_blake3_update(&nir_hash_ctx, &pdev->options4.Native16BitShaderOpsSupported, sizeof(pdev->options4.Native16BitShaderOpsSupported));
++         _mesa_blake3_update(&nir_hash_ctx, "vitox-dxil-0.0.24.196", 21); /* Vitox: DXIL changes (pack_half lowering) invalidate cached DXIL */
 +#endif
           if (stage != MESA_SHADER_FRAGMENT) {
              _mesa_blake3_update(&nir_hash_ctx, &lower_view_index, sizeof(lower_view_index));
              _mesa_blake3_update(&nir_hash_ctx, &force_sample_rate_shading, sizeof(force_sample_rate_shading));
-@@ -2060,6 +2076,9 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
+@@ -1094,10 +1689,22 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
+ 
+       pipeline->templates.shaders[stage].bc = slot;
+ 
++#ifdef VITOX_UWP /* Vitox 0.0.24.100: a NIR-bisect variant must never reach the (disk-saved) pipeline cache */
++      if (vitox_nb_ps && slot->pShaderBytecode == vitox_nb_ps) {
++         vitox_nb_uncached = true;
++         continue;
++      }
++#endif
+       if (cache)
+          dzn_pipeline_cache_add_dxil_shader(cache, stages[stage].dxil_hash, stage, slot);
+    }
+ 
++#ifdef VITOX_UWP
++   if (vitox_nb_uncached) {
++      vitox_nb_uncached = false;
++      cache = NULL;
++   }
++#endif
+    if (cache)
+       dzn_pipeline_cache_add_gfx_pipeline(pipeline, cache, vert_input_count, pipeline_hash,
+                                           dxil_hashes);
+@@ -1192,7 +1799,40 @@ dzn_graphics_pipeline_translate_vi(struct dzn_graphics_pipeline *pipeline,
+             slot_class[attr->binding] == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? 1 : 0,
+          .AlignedByteOffset = attr->offset,
+       };
++#if 0 /* 0.0.24.93: unaligned element -> alias slot. DISABLED in 0.0.24.94: the Xbox GPU ignores the low bits of the
++       * shifted vertex buffer address (garbage models); Vita3K now repacks such streams (compat/vitox_vertex_realign.h),
++       * and anything left unaligned is rejected and contained (draw skipped) instead of drawn wrong */
++      const uint8_t delta = attr->offset & 3;
++      if (delta) {
++         unsigned k = 0;
++         while (k < pipeline->vb.vitox_alias_count &&
++                (pipeline->vb.vitox_alias_src[k] != attr->binding || pipeline->vb.vitox_alias_delta[k] != delta))
++            k++;
++         if (k == pipeline->vb.vitox_alias_count) {
++            if (pipeline->vb.count + k >= MAX_VBS)
++               continue; /* no free slot: keep the element as it was (the PSO is then rejected and contained) */
++            pipeline->vb.vitox_alias_src[k] = attr->binding;
++            pipeline->vb.vitox_alias_delta[k] = delta;
++            pipeline->vb.vitox_alias_count++;
++         }
++         inputs[attr->location].InputSlot = pipeline->vb.count + k;
++         inputs[attr->location].AlignedByteOffset = attr->offset - delta;
++      }
++#endif
+    }
++#ifdef VITOX_UWP
++   if (pipeline->vb.vitox_alias_count) {
++      static int vitox_alias_logged; /* logging only; a racy count is fine */
++      if (++vitox_alias_logged <= 8) {
++         fprintf(stderr, "[vitox-vi] pipeline %p: %u unaligned-offset alias slot(s) after %u binding(s):", (void *)pipeline,
++                 pipeline->vb.vitox_alias_count, pipeline->vb.count);
++         for (unsigned k = 0; k < pipeline->vb.vitox_alias_count; k++)
++            fprintf(stderr, " slot%u=binding%u+%u", pipeline->vb.count + k, pipeline->vb.vitox_alias_src[k], pipeline->vb.vitox_alias_delta[k]);
++         fprintf(stderr, "\n");
++         fflush(stderr);
++      }
++   }
++#endif
+ 
+    return VK_SUCCESS;
+ }
+@@ -2060,6 +2700,10 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
        hres = ID3D12Device4_CreatePipelineState(device->dev, stream_desc,
                                                 &IID_ID3D12PipelineState,
                                                 (void **)&pipeline->base.state);
 +#ifdef VITOX_UWP /* Vitox M7B.1: logging only */
 +      vitox_pso_log_create(device, "base", hres, stream_desc, NULL, pipeline->base.state);
++      vitox_nir_bisect_pso_done(stream_desc, hres); /* Vitox 0.0.24.100 DIAGNOSTIC */
 +#endif
        if (FAILED(hres)) {
           ret = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
           goto out;
-@@ -2189,6 +2208,9 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+@@ -2067,6 +2711,20 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
+ 
+       dzn_graphics_pipeline_cleanup_dxil_shaders(pipeline);
+    }
++#ifdef VITOX_UWP
++   else {
++      /* Vitox 0.0.24.172 (stutter): pipelines with dynamic stencil masks / depth bias only get their D3D12 PSO at the
++       * first draw (dzn_graphics_pipeline_get_state on the render thread), and the Xbox driver compile then stalls a
++       * frame. Build the common variant now, on the thread creating the pipeline (Vita3K's async compile workers):
++       * stencil compare/write masks 0xFF, depth bias 0, 16-bit strip cut. Fields a pipeline does not vary on are masked.
++       */
++      struct dzn_graphics_pipeline_variant_key vitox_key = { 0 };
++      vitox_key.ib_strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
++      vitox_key.stencil_test.front.compare_mask = vitox_key.stencil_test.back.compare_mask = 0xff;
++      vitox_key.stencil_test.front.write_mask = vitox_key.stencil_test.back.write_mask = 0xff;
++      (void)dzn_graphics_pipeline_get_state(pipeline, &vitox_key);
++   }
++#endif
+ 
+    dzn_graphics_pipeline_cleanup_nir_shaders(pipeline);
+    ret = VK_SUCCESS;
+@@ -2189,6 +2847,9 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
  
     struct dzn_device *device =
        container_of(pipeline->base.base.device, struct dzn_device, vk);
@@ -352,7 +1394,15 @@ index 65ccc0e..467139d 100644
     struct dzn_physical_device *pdev =
        container_of(device->vk.physical, struct dzn_physical_device, vk);
  
-@@ -2240,6 +2262,15 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+@@ -2236,12 +2897,31 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+ 
+       update_stencil_state(pdev, pipeline, stream_buf, &masked_key);
+ 
++#ifdef VITOX_UWP /* Vitox 0.0.24.96 DIAGNOSTIC: log + DXIL-dump the stream BEFORE the driver sees it (the XBSC crash is inside this call) */
++      vitox_pso_log_create(device, "variant-pre", S_FALSE, &stream_desc, &masked_key, NULL);
++      vitox_xbsc_bisect(device, &stream_desc); /* Vitox 0.0.24.98 DIAGNOSTIC: copies only, before the real call */
++#endif
+       ASSERTED HRESULT hres = ID3D12Device4_CreatePipelineState(device->dev, &stream_desc,
                                                                  &IID_ID3D12PipelineState,
                                                                  (void**)(&variant->state));
        assert(!FAILED(hres));
@@ -361,14 +1411,22 @@ index 65ccc0e..467139d 100644
 +         vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY, "VITOX PSO variant CreatePipelineState hr=0x%08lx", (unsigned long)hres);
 +      /* Vitox M7B.1: logging only (vk_errorf reaches only debug_utils messengers, which Vita3K has none of on Xbox) */
 +      vitox_pso_log_create(device, "variant", hres, &stream_desc, &masked_key, variant->state);
++      vitox_nir_bisect_pso_done(&stream_desc, hres); /* Vitox 0.0.24.100 DIAGNOSTIC */
 +      /* Vitox M7B.2: DIAGNOSTIC bisect on copies of this stream (once); variant->state stays NULL */
 +      if (FAILED(hres))
 +         vitox_pso_bisect(device, &stream_desc);
 +#endif
        he = _mesa_hash_table_insert(pipeline->variants, &variant->key, variant);
        assert(he);
++#ifdef VITOX_UWP
++      /* Vitox 0.0.24.173 (stutter, option 1): tell the app which variant this pipeline needed, so it can rebuild it at boot */
++      if (vitox_variant_cb && variant->state)
++         vitox_variant_cb((uint64_t)(uintptr_t)dzn_graphics_pipeline_to_handle(pipeline), &variant->key, (uint32_t)sizeof(variant->key));
++#endif
     } else {
-@@ -2253,6 +2284,17 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
+       variant = he->data;
+    }
+@@ -2253,9 +2933,53 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
        ID3D12PipelineState_Release(pipeline->base.state);
  
     pipeline->base.state = variant->state;
@@ -386,30 +1444,97 @@ index 65ccc0e..467139d 100644
     return variant->state;
  }
  
-@@ -2501,6 +2543,9 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
++#ifdef VITOX_UWP
++/* Vitox 0.0.24.173: see vitox_variant_cb above */
++__declspec(dllexport) void
++vitox_dzn_set_variant_callback(vitox_variant_cb_t cb)
++{
++   vitox_variant_cb = cb;
++}
++
++__declspec(dllexport) uint32_t
++vitox_dzn_variant_key_size(void)
++{
++   return (uint32_t)sizeof(struct dzn_graphics_pipeline_variant_key);
++}
++
++/* Builds (or finds) the variant for a recorded key. Only for a pipeline no other thread uses yet (the variant table is not
++ * locked): the app calls it right after vkCreateGraphicsPipelines, before publishing the pipeline. Returns 1 on success. */
++__declspec(dllexport) int
++vitox_dzn_prebuild_variant(uint64_t pipeline_handle, const void *key, uint32_t size)
++{
++   if (!pipeline_handle || !key || size != sizeof(struct dzn_graphics_pipeline_variant_key))
++      return 0;
++   VK_FROM_HANDLE(dzn_pipeline, base, (VkPipeline)(uintptr_t)pipeline_handle);
++   if (base->type != VK_PIPELINE_BIND_POINT_GRAPHICS)
++      return 0;
++   struct dzn_graphics_pipeline *pipeline = container_of(base, struct dzn_graphics_pipeline, base);
++   if (!pipeline->variants)
++      return 1; /* single PSO, already built at creation */
++   struct dzn_graphics_pipeline_variant_key k;
++   memcpy(&k, key, sizeof(k));
++   return dzn_graphics_pipeline_get_state(pipeline, &k) != NULL;
++}
++#endif
++
+ #define DZN_INDIRECT_CMD_SIG_MAX_ARGS 4
+ 
+ ID3D12CommandSignature *
+@@ -2501,6 +3225,10 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
        _mesa_blake3_init(&pipeline_hash_ctx);
        vk_pipeline_hash_shader_stage(pipeline->base.flags, &info->stage, NULL, spirv_hash);
        _mesa_blake3_update(&pipeline_hash_ctx, &device->bindless, sizeof(device->bindless));
 +#ifdef VITOX_UWP /* Vitox M7B.4: lower_int16 depends on this capability and changes the DXIL, so it is part of the cache key */
 +      _mesa_blake3_update(&pipeline_hash_ctx, &pdev->options4.Native16BitShaderOpsSupported, sizeof(pdev->options4.Native16BitShaderOpsSupported));
++      _mesa_blake3_update(&pipeline_hash_ctx, "vitox-dxil-0.0.24.196", 21); /* Vitox: DXIL changes (pack_half lowering) invalidate cached DXIL */
 +#endif
        _mesa_blake3_update(&pipeline_hash_ctx, spirv_hash, sizeof(spirv_hash));
        _mesa_blake3_update(&pipeline_hash_ctx, layout->stages[MESA_SHADER_COMPUTE].hash,
                          sizeof(layout->stages[MESA_SHADER_COMPUTE].hash));
-@@ -2518,6 +2563,9 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
+@@ -2518,6 +3246,10 @@ dzn_compute_pipeline_compile_shader(struct dzn_device *device,
        blake3_hasher nir_hash_ctx;
        _mesa_blake3_init(&nir_hash_ctx);
        _mesa_blake3_update(&nir_hash_ctx, &device->bindless, sizeof(device->bindless));
 +#ifdef VITOX_UWP /* Vitox M7B.4: lower_int16 depends on this capability and changes the DXIL, so it is part of the cache key */
 +      _mesa_blake3_update(&nir_hash_ctx, &pdev->options4.Native16BitShaderOpsSupported, sizeof(pdev->options4.Native16BitShaderOpsSupported));
++      _mesa_blake3_update(&nir_hash_ctx, "vitox-dxil-0.0.24.196", 21); /* Vitox: DXIL changes (pack_half lowering) invalidate cached DXIL */
 +#endif
        _mesa_blake3_update(&nir_hash_ctx, spirv_hash, sizeof(spirv_hash));
        _mesa_blake3_final(&nir_hash_ctx, nir_hash);
     }
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_sync.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_sync.c
+diff --git a/src/microsoft/vulkan/dzn_private.h b/src/microsoft/vulkan/dzn_private.h
+index 9b1f5ab..13c9c09 100644
+--- a/src/microsoft/vulkan/dzn_private.h
++++ b/src/microsoft/vulkan/dzn_private.h
+@@ -942,6 +942,14 @@ struct dzn_graphics_pipeline {
+    struct {
+       unsigned count;
+       uint32_t strides[MAX_VBS];
++#ifdef VITOX_UWP
++      /* Vitox 0.0.24.93: the Xbox driver rejects input elements whose AlignedByteOffset is not a multiple of 4
++       * (E_INVALIDARG). Such an element moves to an alias slot (count + k) at offset & ~3; at draw time the alias slot
++       * gets the source binding's view with BufferLocation + delta, so the same bytes are read. */
++      unsigned vitox_alias_count;
++      uint8_t vitox_alias_src[MAX_VBS];
++      uint8_t vitox_alias_delta[MAX_VBS];
++#endif
+    } vb;
+ 
+    struct {
+@@ -1016,6 +1024,9 @@ struct dzn_graphics_pipeline {
+ 
+    ID3D12CommandSignature *indirect_cmd_sigs[DZN_NUM_INDIRECT_DRAW_CMD_SIGS];
+    struct hash_table *custom_stride_cmd_sigs;
++#ifdef VITOX_UWP
++   uint8_t vitox_skip; /* Vitox 0.0.24.84: 0 = not checked, 1 = draws normally, 2 = draws skipped (vitox_pso_pipeline_skipped) */
++#endif
+ };
+ 
+ #define dzn_graphics_pipeline_get_desc(pipeline, streambuf, name) \
+diff --git a/src/microsoft/vulkan/dzn_sync.c b/src/microsoft/vulkan/dzn_sync.c
 index 48dff7b..28df8fc 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/dzn_sync.c
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/dzn_sync.c
+--- a/src/microsoft/vulkan/dzn_sync.c
++++ b/src/microsoft/vulkan/dzn_sync.c
 @@ -46,11 +46,18 @@ dzn_sync_init(struct vk_device *device,
     D3D12_FENCE_FLAGS flags = (sync->flags & VK_SYNC_IS_SHAREABLE) ?
        D3D12_FENCE_FLAG_SHARED : D3D12_FENCE_FLAG_NONE;
@@ -445,84 +1570,10 @@ index 48dff7b..28df8fc 100644
  
     return VK_SUCCESS;
  }
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/vulkan/wsi/wsi_common_win32.cpp b/C:/Vitox/Vitox-M6/mesa/src/vulkan/wsi/wsi_common_win32.cpp
-index 6929684..666b3d7 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/vulkan/wsi/wsi_common_win32.cpp
-+++ b/C:/Vitox/Vitox-M6/mesa/src/vulkan/wsi/wsi_common_win32.cpp
-@@ -40,6 +40,63 @@
- #include <directx/d3d12.h>
- #include <dxguids/dxguids.h>
- 
-+#ifdef VITOX_UWP
-+/* Vitox (WindowsStore / Xbox): this WSI presents through DirectComposition (CreateTargetForHwnd)
-+ * or GDI, both desktop-only, and only to an HWND. A packaged CoreWindow app has neither, so the
-+ * Win32 surface platform is not offered: the host owns presentation (its own D3D12 swapchain for
-+ * the CoreWindow) and receives images through VK_KHR_external_memory_win32. These are the
-+ * symbols wsi_common.c and the entrypoint table reference. */
-+
-+VKAPI_ATTR VkBool32 VKAPI_CALL
-+wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex)
-+{
-+   return VK_FALSE;
-+}
-+
-+VKAPI_ATTR VkResult VKAPI_CALL
-+wsi_CreateWin32SurfaceKHR(VkInstance _instance, const VkWin32SurfaceCreateInfoKHR *pCreateInfo,
-+                          const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
-+{
-+   mesa_loge("Vitox UWP: VK_KHR_win32_surface is not available (no HWND / DirectComposition); "
-+             "present through the host-owned CoreWindow swapchain");
-+   return VK_ERROR_INITIALIZATION_FAILED;
-+}
-+
-+void
-+wsi_win32_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
-+                          const VkAllocationCallbacks *pAllocator)
-+{
-+   VK_FROM_HANDLE(vk_instance, instance, _instance);
-+   vk_free2(&instance->alloc, pAllocator, icd_surface);
-+}
-+
-+enum wsi_swapchain_blit_type
-+wsi_dxgi_image_needs_blit(const struct wsi_device *wsi, const struct wsi_dxgi_image_params *params, VkDevice device)
-+{
-+   return WSI_SWAPCHAIN_NO_BLIT;
-+}
-+
-+VkResult
-+wsi_dxgi_configure_image(const struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *pCreateInfo,
-+                         const struct wsi_dxgi_image_params *params, struct wsi_image_info *info)
-+{
-+   return VK_ERROR_INITIALIZATION_FAILED;
-+}
-+
-+VkResult
-+wsi_win32_init_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc, VkPhysicalDevice physical_device)
-+{
-+   wsi_device->wsi[VK_ICD_WSI_PLATFORM_WIN32] = NULL;
-+   return VK_SUCCESS;
-+}
-+
-+void
-+wsi_win32_finish_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc)
-+{
-+}
-+
-+#else /* !VITOX_UWP: upstream implementation, unchanged */
-+
- #include <dcomp.h>
- 
- #if defined(__GNUC__)
-@@ -1141,3 +1198,5 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
- 
-    vk_free(alloc, wsi);
- }
-+
-+#endif /* VITOX_UWP */
-diff --git a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/meson.build b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/meson.build
+diff --git a/src/microsoft/vulkan/meson.build b/src/microsoft/vulkan/meson.build
 index 800fdc2..8c09118 100644
---- a/C:/Vitox/toolchain/src/mesa-26.2.5/src/microsoft/vulkan/meson.build
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/meson.build
+--- a/src/microsoft/vulkan/meson.build
++++ b/src/microsoft/vulkan/meson.build
 @@ -28,6 +28,7 @@ dzn_drirc = custom_target(
  
  libdzn_files = files(
@@ -531,48 +1582,12 @@ index 800fdc2..8c09118 100644
    'dzn_descriptor_set.c',
    'dzn_device.c',
    'dzn_dxcore.cpp',
-diff --git a/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.h b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.h
+diff --git a/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.c b/src/microsoft/vulkan/vitox_pso_diag.c
 new file mode 100644
-index 0000000..1f22af7
+index 0000000..6cc5fa0
 --- /dev/null
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.h
-@@ -0,0 +1,30 @@
-+/* Vitox M7B.1 (VITOX_UWP only): LOGGING-ONLY diagnostics for D3D12 pipeline-state creation in dzn.
-+ * Writes to stderr (the Vitox app redirects it to LocalState). Nothing here changes a PSO, a stream or a result.
-+ * The only behavioural addition (in dzn_cmd_buffer.c) is the labelled DIAGNOSTIC CONTAINMENT: a draw whose
-+ * pipeline has no D3D12 state is not issued to D3D12 and is counted in vitox_dzn_pso_failures, which the probe
-+ * polls to stop rendering immediately. */
-+#ifndef VITOX_PSO_DIAG_H
-+#define VITOX_PSO_DIAG_H
-+#ifdef VITOX_UWP
-+
-+#include "dzn_private.h"
-+
-+/* incremented for every draw skipped because the bound pipeline has no ID3D12PipelineState */
-+extern __declspec(dllexport) volatile long vitox_dzn_pso_failures;
-+
-+/* Log one CreatePipelineState attempt: path ("base" / "variant"), HRESULT, device-removed reason, the variant key
-+ * (NULL for the base path), and every subobject of the stream in order. */
-+void vitox_pso_log_create(struct dzn_device *device, const char *path, HRESULT hr, const D3D12_PIPELINE_STATE_STREAM_DESC *stream,
-+                          const struct dzn_graphics_pipeline_variant_key *key, const void *result_state);
-+
-+/* ---- Vitox M7B.2 (VITOX_UWP only): DIAGNOSTIC field bisect. Never changes the real pipeline, stream or result. ---- */
-+
-+/* dzn_device_create_root_sig: remember the root-signature layout (params, ranges, static samplers) for the bisect report */
-+void vitox_pso_root_sig_created(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, const void *sig);
-+
-+/* first failed variant: format support, DXIL signature/resource inventory, root-signature summary, then CreatePipelineState
-+ * on modified COPIES of the failed stream (tests 0..14). Every diagnostic PSO is released immediately. Runs once. */
-+void vitox_pso_bisect(struct dzn_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *failed);
-+
-+#endif
-+#endif
-diff --git a/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.c b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.c
-new file mode 100644
-index 0000000..6bf88a3
---- /dev/null
-+++ b/C:/Vitox/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.c
-@@ -0,0 +1,900 @@
++++ b/src/microsoft/vulkan/vitox_pso_diag.c
+@@ -0,0 +1,1220 @@
 +/* Vitox M7B.1 (VITOX_UWP only): LOGGING-ONLY D3D12 PSO diagnostics for dzn - see vitox_pso_diag.h. */
 +#ifdef VITOX_UWP
 +
@@ -587,6 +1602,8 @@ index 0000000..6bf88a3
 +static void capture_control(const char *path, HRESULT hr, const D3D12_PIPELINE_STATE_STREAM_DESC *stream);
 +/* M7B.3: SFI0 feature flags of a DXIL blob (defined below); false if absent */
 +static bool dxil_sfi0(const D3D12_SHADER_BYTECODE *bc, uint64_t *flags);
++/* 0.0.24.82: " in-used=NAMEi:mask/always_reads,..." for a PS input signature (defined below) */
++static void log_ps_inputs(const D3D12_SHADER_BYTECODE *bc);
 +
 +/* ---- SHA-256 (FIPS 180-4), for DXIL blob identification only ---- */
 +static const uint32_t k_sha[64] = {
@@ -723,8 +1740,33 @@ index 0000000..6bf88a3
 +            sha256_hex(w->desc.pShaderBytecode, w->desc.BytecodeLength, sha);
 +         uint64_t sfi0 = 0;
 +         const bool has_sfi0 = dxil_sfi0(&w->desc, &sfi0);
-+         fprintf(stderr, " DXIL %zu B sha256 %s SFI0=%s0x%llx NativeLowPrecision=%d\n", (size_t)w->desc.BytecodeLength, sha, has_sfi0 ? "" : "absent/",
++         fprintf(stderr, " DXIL %zu B sha256 %s SFI0=%s0x%llx NativeLowPrecision=%d", (size_t)w->desc.BytecodeLength, sha, has_sfi0 ? "" : "absent/",
 +                 (unsigned long long)sfi0, !!(sfi0 & 0x40000));
++         if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)
++            log_ps_inputs(&w->desc);
++         fprintf(stderr, "\n");
++         /* Vitox 0.0.24.73 (M9A.6 DIAGNOSTIC, read-only): the whole container of an unusually large shader, once per hash,
++          * as hex lines - the Xbox shader compiler (XBSC) crashed on a 45 KB VS (Gravity Rush), to be disassembled offline */
++         /* 0.0.24.96 (Catherine FB XBSC crash at the 20th pipeline, small shaders): dump EVERY shader once per hash (was > 40 KB + GR PS) */
++         if (w->desc.pShaderBytecode) {
++            static char dumped[128][65];
++            static unsigned ndumped;
++            bool seen = false;
++            for (unsigned i = 0; i < ndumped; ++i)
++               seen |= !strcmp(dumped[i], sha);
++            if (!seen && ndumped < 128) {
++               strcpy(dumped[ndumped++], sha);
++               const uint8_t *p = w->desc.pShaderBytecode;
++               fprintf(stderr, "[vitox-dxil] begin %s %zu\n", sha, (size_t)w->desc.BytecodeLength);
++               for (size_t o = 0; o < w->desc.BytecodeLength; o += 64) {
++                  fprintf(stderr, "[vitox-dxil] ");
++                  for (size_t k = o; k < o + 64 && k < w->desc.BytecodeLength; ++k)
++                     fprintf(stderr, "%02x", p[k]);
++                  fprintf(stderr, "\n");
++               }
++               fprintf(stderr, "[vitox-dxil] end %s\n", sha);
++            }
++         }
 +         ++stages;
 +         break;
 +      }
@@ -995,6 +2037,17 @@ index 0000000..6bf88a3
 +   d->nout = p ? parse_sig(p, sz, d->out) : 0;
 +   p = find_part(blob, len, FOURCC('P', 'S', 'V', '0'), &sz);
 +   parse_psv(p, sz, d);
++}
++
++static void log_ps_inputs(const D3D12_SHADER_BYTECODE *bc) {
++   struct dxil_info *info = malloc(sizeof(*info));
++   if (!info)
++      return;
++   inspect_dxil(bc, info);
++   fprintf(stderr, " in-used=");
++   for (unsigned i = 0; i < info->nin; i++)
++      fprintf(stderr, "%s%s%u:0x%x/0x%x", i ? "," : "", info->in[i].name, info->in[i].sem_index, info->in[i].mask, info->in[i].rw);
++   free(info);
 +}
 +
 +static const char *sv_name(uint32_t sv) {
@@ -1269,7 +2322,27 @@ index 0000000..6bf88a3
 +}
 +
 +/* ---- the bisect ---- */
-+#define N_TESTS 15
++#define N_TESTS 19
++
++/* 0.0.24.92 (M9A.8 DIAGNOSTIC): input-layout variants for the bisect (tests 15-18) */
++static DXGI_FORMAT int_to_norm(DXGI_FORMAT f) {
++   switch (f) {
++   case DXGI_FORMAT_R8G8B8A8_UINT: return DXGI_FORMAT_R8G8B8A8_UNORM;
++   case DXGI_FORMAT_R8G8B8A8_SINT: return DXGI_FORMAT_R8G8B8A8_SNORM;
++   case DXGI_FORMAT_R16G16B16A16_UINT: return DXGI_FORMAT_R16G16B16A16_UNORM;
++   case DXGI_FORMAT_R16G16B16A16_SINT: return DXGI_FORMAT_R16G16B16A16_SNORM;
++   case DXGI_FORMAT_R16G16_UINT: return DXGI_FORMAT_R16G16_UNORM;
++   case DXGI_FORMAT_R16G16_SINT: return DXGI_FORMAT_R16G16_SNORM;
++   case DXGI_FORMAT_R8G8_UINT: return DXGI_FORMAT_R8G8_UNORM;
++   case DXGI_FORMAT_R8G8_SINT: return DXGI_FORMAT_R8G8_SNORM;
++   case DXGI_FORMAT_R16_UINT: return DXGI_FORMAT_R16_UNORM;
++   case DXGI_FORMAT_R16_SINT: return DXGI_FORMAT_R16_SNORM;
++   case DXGI_FORMAT_R8_UINT: return DXGI_FORMAT_R8_UNORM;
++   case DXGI_FORMAT_R8_SINT: return DXGI_FORMAT_R8_SNORM;
++   default: return f;
++   }
++}
++static D3D12_INPUT_ELEMENT_DESC g_il_copy[D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
 +
 +void vitox_pso_bisect(struct dzn_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *failed) {
 +   static volatile long once;
@@ -1363,6 +2436,10 @@ index 0000000..6bf88a3
 +      "VS+PS -> control pair + control input layout (no elements); failed DS/RTV kept",
 +      "VS+PS -> control pair + control input layout; depth/stencil disabled + DSV UNKNOWN",
 +      "root signature -> control root signature (Vita3K shaders kept) [conditional]",
++      "input layout: integer element formats -> UNORM/SNORM only",
++      "input layout: R16G16B16A16_FLOAT elements -> R16G16_FLOAT only (removes overlap)",
++      "input layout: element offsets rounded down to a multiple of 4 only",
++      "input layout: tests 15 + 16 + 17 together",
 +   };
 +   HRESULT res[N_TESTS];
 +   bool ran[N_TESTS] = { 0 };
@@ -1447,6 +2524,29 @@ index 0000000..6bf88a3
 +            *rs = g_ctl.root_sig;
 +         break;
 +      }
++      case 15:
++      case 16:
++      case 17:
++      case 18: {
++         if (!il || !il->NumElements || il->NumElements > ARRAY_SIZE(g_il_copy)) { skip = "no input layout elements"; break; }
++         memcpy(g_il_copy, il->pInputElementDescs, il->NumElements * sizeof(g_il_copy[0]));
++         unsigned changed = 0;
++         for (unsigned e = 0; e < il->NumElements; e++) {
++            D3D12_INPUT_ELEMENT_DESC *d = &g_il_copy[e];
++            if (t == 15 || t == 18) {
++               const DXGI_FORMAT n = int_to_norm(d->Format);
++               changed += n != d->Format;
++               d->Format = n;
++            }
++            if ((t == 16 || t == 18) && d->Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
++               d->Format = DXGI_FORMAT_R16G16_FLOAT, changed++;
++            if ((t == 17 || t == 18) && d->AlignedByteOffset != D3D12_APPEND_ALIGNED_ELEMENT && (d->AlignedByteOffset & 3))
++               d->AlignedByteOffset &= ~3u, changed++;
++         }
++         if (!changed) { skip = "no element affected"; break; }
++         il->pInputElementDescs = g_il_copy;
++         break;
++      }
 +      }
 +#undef SET_DS
 +      if (skip) {
@@ -1472,4 +2572,724 @@ index 0000000..6bf88a3
 +   fflush(stderr);
 +}
 +
++/* ======================================================================================================================
++ * Vitox 0.0.24.81 (M9A.6 DIAGNOSTIC, logging only): draw-time input-assembler state per distinct combination.
++ * Gravity Rush: the XBSC crash comes while recording a draw with the PSO of VS dd9f65ac + PS 3359937f even when that
++ * PSO object was already drawn through another VkPipeline (0.0.24.80 reuse test), so the trigger is draw-time state
++ * outside the PSO description. Three lines per new combination (before/after SetPipelineState, prepared); the last
++ * line before a crash shows the step and the state.
++ * ====================================================================================================================== */
++
++/* ======================================================================================================================
++ * Vitox 0.0.24.84 (M9A.6 TITLE-SPECIFIC WORKAROUND, user-approved 2026-10-28): draws of these VS + PS pairs are skipped.
++ * Gravity Rush crashes inside the Xbox shader compiler (newbe_xs null+8 read) the second time it touches this pair, with
++ * or without a duplicate PSO (0.0.24.80), with correct (0.0.24.82) or full (0.0.24.83) input masks. Skipping from the
++ * first use means the object these draws render is missing. The hashes are of DXIL as this build emits it.
++ * ====================================================================================================================== */
++
++static const struct { const char *vs, *ps; } k_skip_pairs[] = {
++   { "ac0c878bdf681a3f5732ec1788ec01d9515da46ddbb631f5bfb75b6706fa7300", "890b17964205f9c8ee3e13071e216e541739ad0d2b4489b28a4b841b38688276" },
++};
++static volatile long g_skipped_draws;
++
++bool vitox_pso_pipeline_skipped(struct dzn_graphics_pipeline *pipeline) {
++   if (!pipeline)
++      return false;
++   if (!pipeline->vitox_skip) {
++      const D3D12_SHADER_BYTECODE *vs = pipeline->templates.shaders[MESA_SHADER_VERTEX].bc;
++      const D3D12_SHADER_BYTECODE *ps = pipeline->templates.shaders[MESA_SHADER_FRAGMENT].bc;
++      bool skip = false;
++      if (vs && ps && vs->pShaderBytecode && ps->pShaderBytecode) {
++         char vs_sha[65], ps_sha[65];
++         sha256_hex(vs->pShaderBytecode, vs->BytecodeLength, vs_sha);
++         sha256_hex(ps->pShaderBytecode, ps->BytecodeLength, ps_sha);
++         for (unsigned i = 0; i < ARRAY_SIZE(k_skip_pairs) && !skip; i++)
++            skip = !strcmp(vs_sha, k_skip_pairs[i].vs) && !strcmp(ps_sha, k_skip_pairs[i].ps);
++         if (skip) {
++            fprintf(stderr, "[vitox-pso] WORKAROUND: pipeline %p (VS %.8s + PS %.8s) is a skipped pair - its draws are not issued\n", (void *)pipeline,
++                    vs_sha, ps_sha);
++            fflush(stderr);
++         }
++      }
++      pipeline->vitox_skip = skip ? 2 : 1;
++   }
++   if (pipeline->vitox_skip != 2)
++      return false;
++   const long n = InterlockedIncrement(&g_skipped_draws);
++   if (n == 1 || n == 100 || n == 10000 || n % 1000000 == 0) {
++      fprintf(stderr, "[vitox-pso] WORKAROUND: %ld draw(s) of skipped pairs not issued\n", n);
++      fflush(stderr);
++   }
++   return true;
++}
++
++#define DRAWLOG_MAX 2048
++static struct { const void *pipeline; int topology, ib_format; bool indexed; unsigned vb_count, strides[8]; } g_drawlog[DRAWLOG_MAX];
++static unsigned g_drawlog_count;
++static SRWLOCK g_drawlog_lock = SRWLOCK_INIT;
++static __declspec(thread) bool t_drawlog_new; /* the current draw's combination was new (set at pre-pipeline) */
++
++void vitox_draw_state_log(const char *stage, const void *vk_pipeline, const void *state, int topology, unsigned vb_count,
++                          const unsigned *strides, int ib_format, bool indexed) {
++   if (!indexed)
++      ib_format = 0;
++   vb_count = MIN2(vb_count, 8);
++   if (!strcmp(stage, "pre-pipeline")) {
++      t_drawlog_new = false;
++      AcquireSRWLockExclusive(&g_drawlog_lock);
++      bool seen = false;
++      for (unsigned i = 0; i < g_drawlog_count && !seen; i++)
++         seen = g_drawlog[i].pipeline == vk_pipeline && g_drawlog[i].topology == topology && g_drawlog[i].ib_format == ib_format &&
++                g_drawlog[i].indexed == indexed && g_drawlog[i].vb_count == vb_count &&
++                !memcmp(g_drawlog[i].strides, strides, vb_count * sizeof(unsigned));
++      if (!seen && g_drawlog_count < DRAWLOG_MAX) {
++         g_drawlog[g_drawlog_count].pipeline = vk_pipeline;
++         g_drawlog[g_drawlog_count].topology = topology, g_drawlog[g_drawlog_count].ib_format = ib_format;
++         g_drawlog[g_drawlog_count].indexed = indexed, g_drawlog[g_drawlog_count].vb_count = vb_count;
++         memcpy(g_drawlog[g_drawlog_count].strides, strides, vb_count * sizeof(unsigned));
++         ++g_drawlog_count;
++         t_drawlog_new = true;
++      }
++      ReleaseSRWLockExclusive(&g_drawlog_lock);
++   }
++   if (!t_drawlog_new)
++      return;
++   fprintf(stderr, "[vitox-draw] %s: pipeline %p state %p topology=%d indexed=%d ib_format=%d vb_count=%u strides=", stage, vk_pipeline, state,
++           topology, indexed, ib_format, vb_count);
++   for (unsigned i = 0; i < vb_count; i++)
++      fprintf(stderr, "%s%u", i ? "," : "", strides[i]);
++   if (!strcmp(stage, "pre-pipeline") && vk_pipeline) { /* 0.0.24.85: which shaders, before anything reaches D3D12 */
++      const struct dzn_graphics_pipeline *gfx = vk_pipeline;
++      static const struct { int stage; const char *name; } st[] = { { MESA_SHADER_VERTEX, "VS" }, { MESA_SHADER_FRAGMENT, "PS" } };
++      for (unsigned i = 0; i < ARRAY_SIZE(st); i++) {
++         const D3D12_SHADER_BYTECODE *bc = gfx->templates.shaders[st[i].stage].bc;
++         char sha[65] = "-";
++         if (bc && bc->pShaderBytecode && bc->BytecodeLength)
++            sha256_hex(bc->pShaderBytecode, bc->BytecodeLength, sha);
++         fprintf(stderr, " %s=%.8s/%zu", st[i].name, sha, bc ? (size_t)bc->BytecodeLength : 0);
++      }
++   }
++   fprintf(stderr, "\n");
++   fflush(stderr);
++}
++
++/* ---- Vitox 0.0.24.98 (M9A.9 DIAGNOSTIC, Catherine FB): XBSC crash bisect ----
++ * The Xbox shader compiler crashes (newbe_xs AV p1=0x8) inside CreatePipelineState of one variant: VS 6c472f0e + PS c86042a0.
++ * Before that real call, CreatePipelineState runs on modified COPIES of its stream, one test at a time. Each test writes
++ * "begin k" to %VITOX_LOCALSTATE%\xbsc_bisect.txt (flushed to disk) before the call and "end k hr" after it, so a test that
++ * crashes the process is the one with a begin and no end. The next launch skips finished and crashed tests and continues.
++ * Every diagnostic PSO is released at once; the real stream and result are untouched. */
++#include "vitox_xbsc_shaders.h"
++#define XB "[vitox-xbsc] "
++#define XBSC_TESTS 7
++static const char *const k_xbsc_vs = "6c472f0e7262b1d9c0dee04dbef1eccfb49238fdff853c98d081c7796b7da66e";
++static const char *const k_xbsc_what[XBSC_TESTS] = {
++   "VS+PS -> dxc substitutes (harness control: must be S_OK)",
++   "PS removed (real VS alone)",
++   "VS -> dxc substitute, real PS",
++   "PS -> dxc substitute, real VS",
++   "real pair, depth + stencil disabled + DSV UNKNOWN",
++   "real pair, RTV R8G8B8A8_UNORM -> B8G8R8A8_UNORM",
++   "real pair, EXACT copy (expected to crash)",
++};
++
++HANDLE vitox_xbsc_open(const wchar_t *name) { /* 0.0.24.100: file name parameter (was fixed to xbsc_bisect.txt) */
++   wchar_t dir[600] = L"";
++   const DWORD n = GetEnvironmentVariableW(L"VITOX_LOCALSTATE", dir, 560);
++   if (!n || n >= 560) {
++      fprintf(stderr, XB "VITOX_LOCALSTATE: GetEnvironmentVariableW=%lu err %lu\n", n, GetLastError());
++      return INVALID_HANDLE_VALUE;
++   }
++   wcscat_s(dir, 600, L"\\"); /* 0.0.24.99: .98 had a single backslash before "xbsc" = the hex escape \xb (err 123) */
++   wcscat_s(dir, 600, name);
++   /* 0.0.24.99: .98 failed with err 123 - log the path, share read/write, plain GENERIC_READ|GENERIC_WRITE + append by seeking */
++   HANDLE f = CreateFile2(dir, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS, NULL);
++   fprintf(stderr, XB "progress file '%ls' (%lu chars): %s err %lu\n", dir, n, f == INVALID_HANDLE_VALUE ? "OPEN FAILED" : "open", GetLastError());
++   fflush(stderr);
++   return f;
++}
++
++void vitox_xbsc_write(HANDLE f, const char *line) {
++   DWORD w;
++   SetFilePointer(f, 0, NULL, FILE_END);
++   WriteFile(f, line, (DWORD)strlen(line), &w, NULL);
++   FlushFileBuffers(f);
++   fprintf(stderr, XB "%s", line);
++   fflush(stderr);
++}
++
++void vitox_sha256(const void *data, size_t size, char out[65]) { sha256_hex(data, size, out); } /* 0.0.24.100: for dzn_pipeline.c */
++
++void vitox_xbsc_bisect(struct dzn_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *stream) {
++   const size_t size = stream->SizeInBytes;
++   if (size > MAX_GFX_PIPELINE_STATE_STREAM_SIZE)
++      return;
++   struct stream_map m;
++   map_stream(stream->pPipelineStateSubobjectStream, size, &m);
++   const void *src = stream->pPipelineStateSubobjectStream;
++   const D3D12_SHADER_BYTECODE *svs = DESC(src, m, VS, D3D12_SHADER_BYTECODE);
++   if (!svs || !svs->pShaderBytecode)
++      return;
++   char sha[65];
++   sha256_hex(svs->pShaderBytecode, svs->BytecodeLength, sha);
++   if (strcmp(sha, k_xbsc_vs))
++      return;
++   static volatile long once;
++   if (InterlockedIncrement(&once) != 1)
++      return;
++   HANDLE f = vitox_xbsc_open(L"xbsc_bisect.txt");
++   if (f == INVALID_HANDLE_VALUE) {
++      fprintf(stderr, XB "VITOX_LOCALSTATE unset or progress file not openable (err %lu): bisect skipped\n", GetLastError());
++      fflush(stderr);
++      return;
++   }
++   /* progress so far: bit k of began / ended */
++   unsigned began = 0, ended = 0;
++   char text[8192];
++   DWORD got = 0;
++   SetFilePointer(f, 0, NULL, FILE_BEGIN);
++   if (ReadFile(f, text, sizeof(text) - 1, &got, NULL)) {
++      text[got] = 0;
++      for (char *l = text; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
++         int k;
++         if (sscanf_s(l, "begin %d", &k) == 1 && k >= 0 && k < XBSC_TESTS)
++            began |= 1u << k;
++         else if (sscanf_s(l, "end %d", &k) == 1 && k >= 0 && k < XBSC_TESTS)
++            ended |= 1u << k;
++      }
++   }
++   char line[400];
++   for (int k = 0; k < XBSC_TESTS; k++)
++      if ((began >> k & 1) && !(ended >> k & 1)) {
++         snprintf(line, sizeof(line), "result %d CRASHED (begin without end, previous launch): %s\n", k, k_xbsc_what[k]);
++         vitox_xbsc_write(f, line);
++         ended |= 1u << k; /* reported once */
++         snprintf(line, sizeof(line), "end %d crashed\n", k);
++         vitox_xbsc_write(f, line);
++      }
++   uintptr_t buf[MAX_GFX_PIPELINE_STATE_STREAM_SIZE / sizeof(uintptr_t)];
++   for (int k = 0; k < XBSC_TESTS; k++) {
++      if (ended >> k & 1)
++         continue;
++      memcpy(buf, src, size);
++      D3D12_SHADER_BYTECODE *vs = DESC(buf, m, VS, D3D12_SHADER_BYTECODE), *ps = DESC(buf, m, PS, D3D12_SHADER_BYTECODE);
++      D3D12_DEPTH_STENCIL_DESC1 *ds1 = DESC(buf, m, DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1);
++      D3D12_DEPTH_STENCIL_DESC2 *ds2 = DESC(buf, m, DEPTH_STENCIL2, D3D12_DEPTH_STENCIL_DESC2);
++      D3D12_DEPTH_STENCIL_DESC *ds0 = DESC(buf, m, DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC);
++      DXGI_FORMAT *dsv = DESC(buf, m, DEPTH_STENCIL_FORMAT, DXGI_FORMAT);
++      vitox_rt_format_array *rt = DESC(buf, m, RENDER_TARGET_FORMATS, vitox_rt_format_array);
++      const D3D12_SHADER_BYTECODE sub_vs = { vitox_xbsc_sub_vs, sizeof(vitox_xbsc_sub_vs) }, sub_ps = { vitox_xbsc_sub_ps, sizeof(vitox_xbsc_sub_ps) };
++      switch (k) {
++      case 0: if (vs) *vs = sub_vs; if (ps) *ps = sub_ps; break;
++      case 1: if (ps) *ps = (D3D12_SHADER_BYTECODE){ NULL, 0 }; break;
++      case 2: if (vs) *vs = sub_vs; break;
++      case 3: if (ps) *ps = sub_ps; break;
++      case 4:
++         if (ds1) ds1->DepthEnable = ds1->StencilEnable = FALSE;
++         if (ds2) ds2->DepthEnable = ds2->StencilEnable = FALSE;
++         if (ds0) ds0->DepthEnable = ds0->StencilEnable = FALSE;
++         if (dsv) *dsv = DXGI_FORMAT_UNKNOWN;
++         break;
++      case 5: if (rt && rt->NumRenderTargets && rt->RTFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM) rt->RTFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM; break;
++      default: break;
++      }
++      snprintf(line, sizeof(line), "begin %d %s\n", k, k_xbsc_what[k]);
++      vitox_xbsc_write(f, line);
++      const D3D12_PIPELINE_STATE_STREAM_DESC d = { size, buf };
++      ID3D12PipelineState *pso = NULL;
++      const HRESULT hr = ID3D12Device4_CreatePipelineState(device->dev, &d, &IID_ID3D12PipelineState, (void **)&pso);
++      if (pso)
++         ID3D12PipelineState_Release(pso);
++      snprintf(line, sizeof(line), "end %d hr=0x%08lx%s\n", k, (unsigned long)hr, FAILED(hr) ? " FAILED" : " OK");
++      vitox_xbsc_write(f, line);
++   }
++   vitox_xbsc_write(f, "all tests done; the real CreatePipelineState follows\n");
++   CloseHandle(f);
++}
++
 +#endif
+diff --git a/Vitox-M6/mesa/src/microsoft/vulkan/vitox_pso_diag.h b/src/microsoft/vulkan/vitox_pso_diag.h
+new file mode 100644
+index 0000000..6303c7b
+--- /dev/null
++++ b/src/microsoft/vulkan/vitox_pso_diag.h
+@@ -0,0 +1,52 @@
++/* Vitox M7B.1 (VITOX_UWP only): LOGGING-ONLY diagnostics for D3D12 pipeline-state creation in dzn.
++ * Writes to stderr (the Vitox app redirects it to LocalState). Nothing here changes a PSO, a stream or a result.
++ * The only behavioural addition (in dzn_cmd_buffer.c) is the labelled DIAGNOSTIC CONTAINMENT: a draw whose
++ * pipeline has no D3D12 state is not issued to D3D12 and is counted in vitox_dzn_pso_failures, which the probe
++ * polls to stop rendering immediately. */
++#ifndef VITOX_PSO_DIAG_H
++#define VITOX_PSO_DIAG_H
++#ifdef VITOX_UWP
++
++#include "dzn_private.h"
++
++/* incremented for every draw skipped because the bound pipeline has no ID3D12PipelineState */
++extern __declspec(dllexport) volatile long vitox_dzn_pso_failures;
++
++/* Log one CreatePipelineState attempt: path ("base" / "variant"), HRESULT, device-removed reason, the variant key
++ * (NULL for the base path), and every subobject of the stream in order. */
++void vitox_pso_log_create(struct dzn_device *device, const char *path, HRESULT hr, const D3D12_PIPELINE_STATE_STREAM_DESC *stream,
++                          const struct dzn_graphics_pipeline_variant_key *key, const void *result_state);
++
++/* ---- Vitox M7B.2 (VITOX_UWP only): DIAGNOSTIC field bisect. Never changes the real pipeline, stream or result. ---- */
++
++/* dzn_device_create_root_sig: remember the root-signature layout (params, ranges, static samplers) for the bisect report */
++void vitox_pso_root_sig_created(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, const void *sig);
++
++/* first failed variant: format support, DXIL signature/resource inventory, root-signature summary, then CreatePipelineState
++ * on modified COPIES of the failed stream (tests 0..14). Every diagnostic PSO is released immediately. Runs once. */
++void vitox_pso_bisect(struct dzn_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *failed);
++
++/* ---- Vitox 0.0.24.84 (M9A.6 TITLE-SPECIFIC WORKAROUND, user-approved 2026-10-28): skipped shader pairs ----
++ * true when the pipeline's VS + PS are a pair the Xbox shader compiler (XBSC) crashes on; its draws are then not issued
++ * (no D3D12 PSO is created or set for it). Only Gravity Rush's VS 45540 B ac0c878b + PS 6489 B 890b1796 for now. */
++bool vitox_pso_pipeline_skipped(struct dzn_graphics_pipeline *pipeline);
++
++/* ---- Vitox 0.0.24.98 (M9A.9 DIAGNOSTIC): XBSC crash bisect on copies of the Catherine FB crash variant (VS 6c472f0e) ---- */
++void vitox_xbsc_bisect(struct dzn_device *device, const D3D12_PIPELINE_STATE_STREAM_DESC *stream);
++/* 0.0.24.100: helpers shared with the NIR bisect in dzn_pipeline.c: SHA-256 hex, and a progress file in %VITOX_LOCALSTATE%
++ * (opened read/write; each written line is appended, flushed to disk and echoed to stderr) */
++void vitox_sha256(const void *data, size_t size, char out[65]);
++HANDLE vitox_xbsc_open(const wchar_t *name);
++void vitox_xbsc_write(HANDLE f, const char *line);
++/* 0.0.24.100: the PSO for a diagnostic NIR-bisect variant returned (pipeline creation hooks; no-op for any other PS) */
++void vitox_nir_bisect_pso_done(const D3D12_PIPELINE_STATE_STREAM_DESC *stream, HRESULT hr);
++
++/* ---- Vitox 0.0.24.81 (M9A.6 DIAGNOSTIC, logging only): draw-time IA state, once per distinct combination ---- */
++
++/* stage: "pre-pipeline" (before SetPipelineState), "post-pipeline", "prepared" (all state set, the draw follows).
++ * Logs only for the first draw of each (pipeline, topology, vertex strides, index format, indexed) combination. */
++void vitox_draw_state_log(const char *stage, const void *vk_pipeline, const void *state, int topology, unsigned vb_count,
++                          const unsigned *strides, int ib_format, bool indexed);
++
++#endif
++#endif
+diff --git a/Vitox-M6/mesa/src/microsoft/vulkan/vitox_xbsc_shaders.h b/src/microsoft/vulkan/vitox_xbsc_shaders.h
+new file mode 100644
+index 0000000..85a74e0
+--- /dev/null
++++ b/src/microsoft/vulkan/vitox_xbsc_shaders.h
+@@ -0,0 +1,311 @@
++/* Vitox 0.0.24.98 (XBSC bisect, Catherine FB): dxc 6.4 signed substitutes with the crashing pair's exact signatures
++ * (VS in TEXCOORD0..3 -> out TEXCOORD0..3 + SV_Position reg 4; PS in TEXCOORD0..3 -> SV_Target0). Sources: vs.hlsl / ps.hlsl */
++static const unsigned char vitox_xbsc_sub_vs[3920] = {
++   0x44,0x58,0x42,0x43,0xe3,0x36,0xcc,0x31,0xac,0xcc,0x50,0xc3,0x4d,0xb1,0xa7,0xc5,0x76,0x18,0xed,0x9a,0x01,0x00,0x00,0x00,
++   0x50,0x0f,0x00,0x00,0x07,0x00,0x00,0x00,0x3c,0x00,0x00,0x00,0x4c,0x00,0x00,0x00,0xe8,0x00,0x00,0x00,0xb0,0x01,0x00,0x00,
++   0x30,0x03,0x00,0x00,0x6c,0x08,0x00,0x00,0x88,0x08,0x00,0x00,0x53,0x46,0x49,0x30,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x49,0x53,0x47,0x31,0x94,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x88,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x88,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,
++   0x01,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x88,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x88,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x00,0x00,0x00,0x4f,0x53,0x47,0x31,0xc0,0x00,0x00,0x00,
++   0x05,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xa8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xa8,0x00,0x00,0x00,
++   0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0xa8,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xa8,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x03,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xb1,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x53,0x56,0x5f,0x50,0x6f,0x73,0x69,0x74,0x69,0x6f,0x6e,0x00,0x00,0x00,0x00,
++   0x50,0x53,0x56,0x30,0x78,0x01,0x00,0x00,0x34,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0x01,0x00,0x00,0x00,0x04,0x05,0x00,0x04,0x05,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x49,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x50,0x00,0x00,0x00,
++   0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,
++   0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,
++   0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,
++   0x00,0x6d,0x61,0x69,0x6e,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x03,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x44,0x00,0x03,0x00,0x00,0x00,
++   0x0a,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x01,0x44,0x00,0x03,0x00,0x00,0x00,0x13,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x01,0x02,0x44,0x00,0x03,0x00,0x00,0x00,0x1c,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x01,0x03,0x44,0x00,0x03,0x00,0x00,0x00,
++   0x25,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x44,0x00,0x03,0x02,0x00,0x00,0x2e,0x00,0x00,0x00,0x01,0x00,0x00,0x00,
++   0x01,0x01,0x44,0x00,0x03,0x02,0x00,0x00,0x37,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x01,0x02,0x44,0x00,0x03,0x02,0x00,0x00,
++   0x40,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x01,0x03,0x44,0x00,0x03,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x01,0x04,0x44,0x03,0x03,0x04,0x00,0x00,0x00,0x10,0x01,0x00,0x00,0x20,0x02,0x00,0x00,0x40,0x04,0x00,0x00,0x80,0x00,0x00,
++   0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x10,0x00,0x00,0x00,0x20,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x80,0x00,0x00,0x00,
++   0x53,0x54,0x41,0x54,0x34,0x05,0x00,0x00,0x64,0x00,0x01,0x00,0x4d,0x01,0x00,0x00,0x44,0x58,0x49,0x4c,0x04,0x01,0x00,0x00,
++   0x10,0x00,0x00,0x00,0x1c,0x05,0x00,0x00,0x42,0x43,0xc0,0xde,0x21,0x0c,0x00,0x00,0x44,0x01,0x00,0x00,0x0b,0x82,0x20,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x00,0x00,0x00,0x07,0x81,0x23,0x91,0x41,0xc8,0x04,0x49,0x06,0x10,0x32,0x39,0x92,0x01,0x84,0x0c,
++   0x25,0x05,0x08,0x19,0x1e,0x04,0x8b,0x62,0x80,0x10,0x45,0x02,0x42,0x92,0x0b,0x42,0x84,0x10,0x32,0x14,0x38,0x08,0x18,0x4b,
++   0x0a,0x32,0x42,0x88,0x48,0x90,0x14,0x20,0x43,0x46,0x88,0xa5,0x00,0x19,0x32,0x42,0xe4,0x48,0x0e,0x90,0x11,0x22,0xc4,0x50,
++   0x41,0x51,0x81,0x8c,0xe1,0x83,0xe5,0x8a,0x04,0x21,0x46,0x06,0x51,0x18,0x00,0x00,0x06,0x00,0x00,0x00,0x1b,0x8c,0xe0,0xff,
++   0xff,0xff,0xff,0x07,0x40,0x02,0xa8,0x0d,0x84,0xf0,0xff,0xff,0xff,0xff,0x03,0x20,0x01,0x00,0x00,0x00,0x49,0x18,0x00,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x82,0x60,0x42,0x20,0x00,0x00,0x00,0x89,0x20,0x00,0x00,0x0f,0x00,0x00,0x00,0x32,0x22,0x08,0x09,
++   0x20,0x64,0x85,0x04,0x13,0x22,0xa4,0x84,0x04,0x13,0x22,0xe3,0x84,0xa1,0x90,0x14,0x12,0x4c,0x88,0x8c,0x0b,0x84,0x84,0x4c,
++   0x10,0x30,0x23,0x00,0x25,0x00,0x8a,0x19,0x80,0x39,0x02,0x30,0x98,0x23,0x40,0x8a,0x31,0x44,0x54,0x44,0x56,0x0c,0x20,0xa2,
++   0x1a,0xc2,0x81,0x80,0x94,0x20,0x00,0x00,0x13,0x14,0x72,0xc0,0x87,0x74,0x60,0x87,0x36,0x68,0x87,0x79,0x68,0x03,0x72,0xc0,
++   0x87,0x0d,0xaf,0x50,0x0e,0x6d,0xd0,0x0e,0x7a,0x50,0x0e,0x6d,0x00,0x0f,0x7a,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,
++   0x90,0x0e,0x71,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x78,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x71,0x60,0x07,0x7a,
++   0x30,0x07,0x72,0xd0,0x06,0xe9,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x76,0x40,0x07,0x7a,0x60,0x07,0x74,
++   0xd0,0x06,0xe6,0x10,0x07,0x76,0xa0,0x07,0x73,0x20,0x07,0x6d,0x60,0x0e,0x73,0x20,0x07,0x7a,0x30,0x07,0x72,0xd0,0x06,0xe6,
++   0x60,0x07,0x74,0xa0,0x07,0x76,0x40,0x07,0x6d,0xe0,0x0e,0x78,0xa0,0x07,0x71,0x60,0x07,0x7a,0x30,0x07,0x72,0xa0,0x07,0x76,
++   0x40,0x07,0x43,0x9e,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x86,0x3c,0x06,0x10,0x00,0x01,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x0c,0x79,0x10,0x20,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xc8,0x02,0x01,0x13,0x00,0x00,0x00,
++   0x32,0x1e,0x98,0x14,0x19,0x11,0x4c,0x90,0x8c,0x09,0x26,0x47,0xc6,0x04,0x43,0xa2,0x12,0x28,0x84,0x11,0x80,0x62,0x28,0x83,
++   0xf2,0x28,0x82,0x52,0x2a,0x90,0x42,0xa1,0x2a,0x89,0x11,0x80,0x42,0x28,0x82,0x32,0xa0,0x1d,0x4b,0x82,0x28,0x10,0x24,0x05,
++   0x10,0x44,0x09,0x10,0x84,0x11,0x10,0x04,0x03,0x10,0x01,0x21,0x10,0x0c,0x40,0x50,0x08,0x04,0x02,0x81,0xc0,0x00,0x14,0x40,
++   0x02,0x00,0x00,0x00,0x79,0x18,0x00,0x00,0x72,0x00,0x00,0x00,0x1a,0x03,0x4c,0x90,0x46,0x02,0x13,0xc4,0x8e,0x0c,0x6f,0xec,
++   0xed,0x4d,0x0c,0x24,0xc6,0x25,0xc7,0x45,0xc6,0x06,0x26,0xc7,0xa5,0x06,0x04,0x05,0x26,0x46,0xcc,0x46,0x26,0x8c,0x8c,0xe6,
++   0x26,0x65,0x43,0x10,0x4c,0x10,0x88,0x61,0x82,0x40,0x10,0x1b,0x84,0x81,0x98,0x20,0x10,0xc5,0x06,0xc1,0x30,0x28,0xd8,0xcd,
++   0x4d,0x10,0x08,0x63,0xc3,0x80,0x24,0xc4,0x04,0x41,0x00,0x36,0x00,0x1b,0x06,0x83,0x61,0x36,0x04,0xcd,0x86,0x61,0x58,0x9c,
++   0x09,0xc2,0x22,0x6d,0x08,0x20,0x12,0x6d,0x61,0x69,0x6e,0x44,0xa8,0x8a,0xb0,0x86,0x9e,0x9e,0xa4,0x88,0x26,0x08,0x45,0x33,
++   0x41,0x28,0x9c,0x0d,0x81,0x31,0x41,0x28,0x9e,0x09,0x02,0x71,0x4c,0x10,0x08,0x64,0x83,0x80,0x65,0x1b,0x16,0x63,0xa2,0x2a,
++   0xab,0x1a,0x2e,0xa3,0xd2,0x36,0x04,0xc3,0x86,0x65,0x98,0xa8,0x8a,0xab,0x86,0x6b,0xa8,0xb4,0x09,0x02,0x91,0x6c,0x08,0xbc,
++   0x0d,0x8b,0x37,0x51,0xd5,0x57,0x0d,0x97,0x57,0x69,0x1b,0x02,0x6c,0xc3,0x82,0x4d,0x54,0x15,0x06,0xd5,0x70,0x61,0x95,0xb6,
++   0x81,0xd8,0x3a,0x30,0x10,0x83,0x09,0x42,0x01,0x6d,0x58,0x8c,0x89,0xaa,0x2c,0x32,0x18,0x2e,0xa3,0xd2,0x36,0x2c,0xc3,0x44,
++   0x55,0x1c,0x19,0x0c,0xd7,0x50,0x69,0x1b,0x16,0x6f,0xa2,0xaa,0x8f,0x0c,0x86,0xcb,0xab,0xb4,0x0d,0x0b,0x36,0x51,0x55,0x18,
++   0x90,0xc1,0x70,0x61,0x95,0xc6,0x65,0xca,0xea,0x0b,0xea,0x6d,0x2e,0x8d,0x2e,0xed,0xcd,0x6d,0x82,0x50,0x44,0x1b,0x16,0x22,
++   0x0d,0x28,0x35,0xb0,0xae,0xe1,0x22,0x2a,0x6d,0x43,0x51,0x06,0x66,0x70,0x06,0x68,0xb0,0x06,0x1b,0x86,0x31,0x60,0x03,0x60,
++   0x43,0xb1,0x48,0x6d,0x00,0x00,0x2c,0xd2,0xdc,0xe6,0xe8,0xe6,0x26,0x08,0x84,0x42,0x63,0x2e,0xed,0xec,0x8b,0x8d,0x6c,0x82,
++   0x40,0x2c,0x34,0xe6,0xd2,0xce,0xbe,0xe6,0xe8,0x26,0x08,0x04,0xb3,0xc1,0x78,0x03,0x38,0x88,0x03,0x39,0x98,0x03,0x3a,0xa8,
++   0xc2,0xc6,0x66,0xd7,0xe6,0x92,0x46,0x56,0xe6,0x46,0x37,0x25,0x08,0xaa,0x90,0xe1,0xb9,0xd8,0x95,0xc9,0xcd,0xa5,0xbd,0xb9,
++   0x4d,0x09,0x88,0x26,0x64,0x78,0x2e,0x76,0x61,0x6c,0x76,0x65,0x72,0x53,0x02,0xa3,0x0e,0x19,0x9e,0xcb,0x1c,0x5a,0x18,0x59,
++   0x99,0x5c,0xd3,0x1b,0x59,0x19,0xdb,0x94,0x20,0xa9,0x44,0x86,0xe7,0x42,0x97,0x07,0x57,0x16,0xe4,0xe6,0xf6,0x46,0x17,0x46,
++   0x97,0xf6,0xe6,0x36,0x37,0x25,0x70,0xea,0x90,0xe1,0xb9,0xd8,0xa5,0x95,0xdd,0x25,0x91,0x4d,0xd1,0x85,0xd1,0x95,0x4d,0x09,
++   0xa0,0x3a,0x64,0x78,0x2e,0x65,0x6e,0x74,0x72,0x79,0x50,0x6f,0x69,0x6e,0x74,0x73,0x53,0x82,0x36,0xe8,0x42,0x86,0xe7,0x32,
++   0xf6,0x56,0xe7,0x46,0x57,0x26,0x37,0x37,0x25,0xa0,0x03,0x00,0x79,0x18,0x00,0x00,0x4c,0x00,0x00,0x00,0x33,0x08,0x80,0x1c,
++   0xc4,0xe1,0x1c,0x66,0x14,0x01,0x3d,0x88,0x43,0x38,0x84,0xc3,0x8c,0x42,0x80,0x07,0x79,0x78,0x07,0x73,0x98,0x71,0x0c,0xe6,
++   0x00,0x0f,0xed,0x10,0x0e,0xf4,0x80,0x0e,0x33,0x0c,0x42,0x1e,0xc2,0xc1,0x1d,0xce,0xa1,0x1c,0x66,0x30,0x05,0x3d,0x88,0x43,
++   0x38,0x84,0x83,0x1b,0xcc,0x03,0x3d,0xc8,0x43,0x3d,0x8c,0x03,0x3d,0xcc,0x78,0x8c,0x74,0x70,0x07,0x7b,0x08,0x07,0x79,0x48,
++   0x87,0x70,0x70,0x07,0x7a,0x70,0x03,0x76,0x78,0x87,0x70,0x20,0x87,0x19,0xcc,0x11,0x0e,0xec,0x90,0x0e,0xe1,0x30,0x0f,0x6e,
++   0x30,0x0f,0xe3,0xf0,0x0e,0xf0,0x50,0x0e,0x33,0x10,0xc4,0x1d,0xde,0x21,0x1c,0xd8,0x21,0x1d,0xc2,0x61,0x1e,0x66,0x30,0x89,
++   0x3b,0xbc,0x83,0x3b,0xd0,0x43,0x39,0xb4,0x03,0x3c,0xbc,0x83,0x3c,0x84,0x03,0x3b,0xcc,0xf0,0x14,0x76,0x60,0x07,0x7b,0x68,
++   0x07,0x37,0x68,0x87,0x72,0x68,0x07,0x37,0x80,0x87,0x70,0x90,0x87,0x70,0x60,0x07,0x76,0x28,0x07,0x76,0xf8,0x05,0x76,0x78,
++   0x87,0x77,0x80,0x87,0x5f,0x08,0x87,0x71,0x18,0x87,0x72,0x98,0x87,0x79,0x98,0x81,0x2c,0xee,0xf0,0x0e,0xee,0xe0,0x0e,0xf5,
++   0xc0,0x0e,0xec,0x30,0x03,0x62,0xc8,0xa1,0x1c,0xe4,0xa1,0x1c,0xcc,0xa1,0x1c,0xe4,0xa1,0x1c,0xdc,0x61,0x1c,0xca,0x21,0x1c,
++   0xc4,0x81,0x1d,0xca,0x61,0x06,0xd6,0x90,0x43,0x39,0xc8,0x43,0x39,0x98,0x43,0x39,0xc8,0x43,0x39,0xb8,0xc3,0x38,0x94,0x43,
++   0x38,0x88,0x03,0x3b,0x94,0xc3,0x2f,0xbc,0x83,0x3c,0xfc,0x82,0x3b,0xd4,0x03,0x3b,0xb0,0xc3,0x8c,0xc8,0x21,0x07,0x7c,0x70,
++   0x03,0x72,0x10,0x87,0x73,0x70,0x03,0x7b,0x08,0x07,0x79,0x60,0x87,0x70,0xc8,0x87,0x77,0xa8,0x07,0x7a,0x98,0x81,0x3c,0xe4,
++   0x80,0x0f,0x6e,0x40,0x0f,0xe5,0xd0,0x0e,0xf0,0x00,0x00,0x00,0x71,0x20,0x00,0x00,0x0b,0x00,0x00,0x00,0x16,0x30,0x0d,0x97,
++   0xef,0x3c,0xfe,0xe2,0x00,0x83,0xd8,0x3c,0xd4,0xe4,0x17,0xb7,0x6d,0x02,0xd5,0x70,0xf9,0xce,0xe3,0x4b,0x93,0x13,0x11,0x28,
++   0x35,0x3d,0xd4,0xe4,0x17,0xb7,0x6d,0x00,0x04,0x03,0x20,0x0d,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x48,0x41,0x53,0x48,
++   0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x20,0x89,0xd9,0x28,0x86,0x9b,0xd9,0xae,0x6b,0x9d,0xfa,0xbc,0xec,0x61,0x4e,0x40,
++   0x44,0x58,0x49,0x4c,0xc0,0x06,0x00,0x00,0x64,0x00,0x01,0x00,0xb0,0x01,0x00,0x00,0x44,0x58,0x49,0x4c,0x04,0x01,0x00,0x00,
++   0x10,0x00,0x00,0x00,0xa8,0x06,0x00,0x00,0x42,0x43,0xc0,0xde,0x21,0x0c,0x00,0x00,0xa7,0x01,0x00,0x00,0x0b,0x82,0x20,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x00,0x00,0x00,0x07,0x81,0x23,0x91,0x41,0xc8,0x04,0x49,0x06,0x10,0x32,0x39,0x92,0x01,0x84,0x0c,
++   0x25,0x05,0x08,0x19,0x1e,0x04,0x8b,0x62,0x80,0x10,0x45,0x02,0x42,0x92,0x0b,0x42,0x84,0x10,0x32,0x14,0x38,0x08,0x18,0x4b,
++   0x0a,0x32,0x42,0x88,0x48,0x90,0x14,0x20,0x43,0x46,0x88,0xa5,0x00,0x19,0x32,0x42,0xe4,0x48,0x0e,0x90,0x11,0x22,0xc4,0x50,
++   0x41,0x51,0x81,0x8c,0xe1,0x83,0xe5,0x8a,0x04,0x21,0x46,0x06,0x51,0x18,0x00,0x00,0x06,0x00,0x00,0x00,0x1b,0x8c,0xe0,0xff,
++   0xff,0xff,0xff,0x07,0x40,0x02,0xa8,0x0d,0x84,0xf0,0xff,0xff,0xff,0xff,0x03,0x20,0x01,0x00,0x00,0x00,0x49,0x18,0x00,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x82,0x60,0x42,0x20,0x00,0x00,0x00,0x89,0x20,0x00,0x00,0x0f,0x00,0x00,0x00,0x32,0x22,0x08,0x09,
++   0x20,0x64,0x85,0x04,0x13,0x22,0xa4,0x84,0x04,0x13,0x22,0xe3,0x84,0xa1,0x90,0x14,0x12,0x4c,0x88,0x8c,0x0b,0x84,0x84,0x4c,
++   0x10,0x30,0x23,0x00,0x25,0x00,0x8a,0x19,0x80,0x39,0x02,0x30,0x98,0x23,0x40,0x8a,0x31,0x44,0x54,0x44,0x56,0x0c,0x20,0xa2,
++   0x1a,0xc2,0x81,0x80,0x94,0x20,0x00,0x00,0x13,0x14,0x72,0xc0,0x87,0x74,0x60,0x87,0x36,0x68,0x87,0x79,0x68,0x03,0x72,0xc0,
++   0x87,0x0d,0xaf,0x50,0x0e,0x6d,0xd0,0x0e,0x7a,0x50,0x0e,0x6d,0x00,0x0f,0x7a,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,
++   0x90,0x0e,0x71,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x78,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x71,0x60,0x07,0x7a,
++   0x30,0x07,0x72,0xd0,0x06,0xe9,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x76,0x40,0x07,0x7a,0x60,0x07,0x74,
++   0xd0,0x06,0xe6,0x10,0x07,0x76,0xa0,0x07,0x73,0x20,0x07,0x6d,0x60,0x0e,0x73,0x20,0x07,0x7a,0x30,0x07,0x72,0xd0,0x06,0xe6,
++   0x60,0x07,0x74,0xa0,0x07,0x76,0x40,0x07,0x6d,0xe0,0x0e,0x78,0xa0,0x07,0x71,0x60,0x07,0x7a,0x30,0x07,0x72,0xa0,0x07,0x76,
++   0x40,0x07,0x43,0x9e,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x86,0x3c,0x06,0x10,0x00,0x01,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x0c,0x79,0x10,0x20,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xc8,0x02,0x01,0x12,0x00,0x00,0x00,
++   0x32,0x1e,0x98,0x14,0x19,0x11,0x4c,0x90,0x8c,0x09,0x26,0x47,0xc6,0x04,0x43,0xa2,0x12,0x28,0x84,0x92,0x28,0x86,0x11,0x80,
++   0x32,0x28,0x8f,0x22,0xa0,0x2a,0x89,0x11,0x80,0x42,0x28,0x82,0x32,0xa0,0x1d,0x4b,0x82,0x28,0x10,0x24,0x05,0x10,0x44,0x09,
++   0x10,0x84,0x11,0x10,0x04,0x03,0x10,0x01,0x21,0x10,0x0c,0x40,0x50,0x08,0x04,0x02,0x81,0xc0,0x00,0x14,0x40,0x02,0x00,0x00,
++   0x79,0x18,0x00,0x00,0x5c,0x00,0x00,0x00,0x1a,0x03,0x4c,0x90,0x46,0x02,0x13,0xc4,0x8e,0x0c,0x6f,0xec,0xed,0x4d,0x0c,0x24,
++   0xc6,0x25,0xc7,0x45,0xc6,0x06,0x26,0xc7,0xa5,0x06,0x04,0x05,0x26,0x46,0xcc,0x46,0x26,0x8c,0x8c,0xe6,0x26,0x65,0x43,0x10,
++   0x4c,0x10,0x88,0x61,0x82,0x40,0x10,0x1b,0x84,0x81,0x98,0x20,0x10,0xc5,0x06,0x61,0x30,0x28,0xd8,0xcd,0x4d,0x10,0x08,0x63,
++   0xc3,0x80,0x24,0xc4,0x04,0x61,0x81,0x36,0x04,0xcb,0x04,0x41,0x00,0x48,0xb4,0x85,0xa5,0xb9,0x4d,0x10,0x88,0x83,0x08,0x55,
++   0x11,0xd6,0xd0,0xd3,0x93,0x14,0xd1,0x04,0xa1,0x58,0x26,0x08,0x05,0xb3,0x21,0x78,0x26,0x08,0x45,0x33,0x41,0x20,0x90,0x09,
++   0x02,0x91,0x6c,0x10,0x2a,0x6b,0xc3,0xf2,0x40,0x91,0x34,0x49,0x03,0xf5,0x48,0xd7,0x86,0x60,0xd8,0xb0,0x0c,0x50,0x24,0x65,
++   0xd2,0x40,0x0d,0xd2,0x35,0x41,0x20,0x94,0x0d,0xc1,0xb6,0x61,0xd9,0xa0,0x48,0xe2,0xa4,0x81,0xda,0xa4,0x6b,0x43,0x50,0x6d,
++   0x58,0x2a,0x28,0x92,0x3c,0x69,0xa0,0x2a,0xe9,0xda,0x40,0x60,0x5a,0xf7,0x4d,0x10,0x0a,0x67,0xc3,0xf2,0x40,0x91,0x34,0x85,
++   0xc1,0x40,0x3d,0xd2,0xb5,0x61,0x19,0xa0,0x48,0xca,0xc2,0x60,0xa0,0x06,0xe9,0xda,0xb0,0x6c,0x50,0x24,0x71,0x61,0x30,0x50,
++   0x9b,0x74,0x6d,0x58,0x2a,0x28,0x92,0xbc,0x30,0x18,0xa8,0x4a,0xba,0xb8,0x4c,0x59,0x7d,0x41,0xbd,0xcd,0xa5,0xd1,0xa5,0xbd,
++   0xb9,0x4d,0x10,0x8a,0x67,0xc3,0x42,0x98,0x41,0x74,0x06,0x13,0x35,0x50,0x84,0x74,0x6d,0x28,0xc4,0x60,0x0c,0xc8,0xa0,0x0c,
++   0xd0,0x60,0xc3,0x00,0x06,0x69,0x00,0x6c,0x28,0x1a,0x47,0x0d,0x00,0xa0,0x0a,0x1b,0x9b,0x5d,0x9b,0x4b,0x1a,0x59,0x99,0x1b,
++   0xdd,0x94,0x20,0xa8,0x42,0x86,0xe7,0x62,0x57,0x26,0x37,0x97,0xf6,0xe6,0x36,0x25,0x20,0x9a,0x90,0xe1,0xb9,0xd8,0x85,0xb1,
++   0xd9,0x95,0xc9,0x4d,0x09,0x8c,0x3a,0x64,0x78,0x2e,0x73,0x68,0x61,0x64,0x65,0x72,0x4d,0x6f,0x64,0x65,0x6c,0x53,0x82,0xa4,
++   0x0e,0x19,0x9e,0x8b,0x5d,0x5a,0xd9,0x5d,0x12,0xd9,0x14,0x5d,0x18,0x5d,0xd9,0x94,0x60,0xa9,0x43,0x86,0xe7,0x52,0xe6,0x46,
++   0x27,0x97,0x07,0xf5,0x96,0xe6,0x46,0x37,0x37,0x25,0x50,0x03,0x00,0x00,0x00,0x00,0x79,0x18,0x00,0x00,0x4c,0x00,0x00,0x00,
++   0x33,0x08,0x80,0x1c,0xc4,0xe1,0x1c,0x66,0x14,0x01,0x3d,0x88,0x43,0x38,0x84,0xc3,0x8c,0x42,0x80,0x07,0x79,0x78,0x07,0x73,
++   0x98,0x71,0x0c,0xe6,0x00,0x0f,0xed,0x10,0x0e,0xf4,0x80,0x0e,0x33,0x0c,0x42,0x1e,0xc2,0xc1,0x1d,0xce,0xa1,0x1c,0x66,0x30,
++   0x05,0x3d,0x88,0x43,0x38,0x84,0x83,0x1b,0xcc,0x03,0x3d,0xc8,0x43,0x3d,0x8c,0x03,0x3d,0xcc,0x78,0x8c,0x74,0x70,0x07,0x7b,
++   0x08,0x07,0x79,0x48,0x87,0x70,0x70,0x07,0x7a,0x70,0x03,0x76,0x78,0x87,0x70,0x20,0x87,0x19,0xcc,0x11,0x0e,0xec,0x90,0x0e,
++   0xe1,0x30,0x0f,0x6e,0x30,0x0f,0xe3,0xf0,0x0e,0xf0,0x50,0x0e,0x33,0x10,0xc4,0x1d,0xde,0x21,0x1c,0xd8,0x21,0x1d,0xc2,0x61,
++   0x1e,0x66,0x30,0x89,0x3b,0xbc,0x83,0x3b,0xd0,0x43,0x39,0xb4,0x03,0x3c,0xbc,0x83,0x3c,0x84,0x03,0x3b,0xcc,0xf0,0x14,0x76,
++   0x60,0x07,0x7b,0x68,0x07,0x37,0x68,0x87,0x72,0x68,0x07,0x37,0x80,0x87,0x70,0x90,0x87,0x70,0x60,0x07,0x76,0x28,0x07,0x76,
++   0xf8,0x05,0x76,0x78,0x87,0x77,0x80,0x87,0x5f,0x08,0x87,0x71,0x18,0x87,0x72,0x98,0x87,0x79,0x98,0x81,0x2c,0xee,0xf0,0x0e,
++   0xee,0xe0,0x0e,0xf5,0xc0,0x0e,0xec,0x30,0x03,0x62,0xc8,0xa1,0x1c,0xe4,0xa1,0x1c,0xcc,0xa1,0x1c,0xe4,0xa1,0x1c,0xdc,0x61,
++   0x1c,0xca,0x21,0x1c,0xc4,0x81,0x1d,0xca,0x61,0x06,0xd6,0x90,0x43,0x39,0xc8,0x43,0x39,0x98,0x43,0x39,0xc8,0x43,0x39,0xb8,
++   0xc3,0x38,0x94,0x43,0x38,0x88,0x03,0x3b,0x94,0xc3,0x2f,0xbc,0x83,0x3c,0xfc,0x82,0x3b,0xd4,0x03,0x3b,0xb0,0xc3,0x8c,0xc8,
++   0x21,0x07,0x7c,0x70,0x03,0x72,0x10,0x87,0x73,0x70,0x03,0x7b,0x08,0x07,0x79,0x60,0x87,0x70,0xc8,0x87,0x77,0xa8,0x07,0x7a,
++   0x98,0x81,0x3c,0xe4,0x80,0x0f,0x6e,0x40,0x0f,0xe5,0xd0,0x0e,0xf0,0x00,0x00,0x00,0x71,0x20,0x00,0x00,0x0b,0x00,0x00,0x00,
++   0x16,0x30,0x0d,0x97,0xef,0x3c,0xfe,0xe2,0x00,0x83,0xd8,0x3c,0xd4,0xe4,0x17,0xb7,0x6d,0x02,0xd5,0x70,0xf9,0xce,0xe3,0x4b,
++   0x93,0x13,0x11,0x28,0x35,0x3d,0xd4,0xe4,0x17,0xb7,0x6d,0x00,0x04,0x03,0x20,0x0d,0x00,0x00,0x00,0x00,0x61,0x20,0x00,0x00,
++   0x78,0x00,0x00,0x00,0x13,0x04,0x41,0x2c,0x10,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x54,0x25,0x40,0x54,0x0a,0x33,0x00,0x34,
++   0x63,0x04,0x20,0x08,0x82,0xf8,0x07,0x00,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x50,0x51,0xe3,0x24,0xc2,0x88,0x41,0x02,0x80,
++   0x20,0x18,0x18,0x95,0xe4,0x3c,0xc5,0x30,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0x35,0x3d,0x50,0x42,0x8c,0x18,0x24,0x00,0x08,
++   0x82,0x81,0x71,0x51,0x50,0x94,0x14,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x60,0xd5,0x23,0x35,0xc6,0x88,0x41,0x02,0x80,0x20,
++   0x18,0x18,0x99,0x05,0x4d,0xc9,0x31,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0x76,0x45,0x54,0x83,0x8c,0x18,0x24,0x00,0x08,0x82,
++   0x81,0xb1,0x61,0x52,0xd5,0x24,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x70,0x99,0x66,0x45,0xca,0x88,0x41,0x02,0x80,0x20,0x18,
++   0x18,0x9d,0xb6,0x5d,0xcd,0x32,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0xb7,0x71,0x58,0xc4,0x8c,0x18,0x24,0x00,0x08,0x82,0x81,
++   0xf1,0x71,0x5d,0x16,0x35,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x80,0x41,0xa7,0x69,0x95,0x33,0x62,0x90,0x00,0x20,0x08,0x06,
++   0x46,0x18,0x78,0xdb,0x16,0x3d,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x88,0xc1,0xc7,0x71,0x15,0x34,0x62,0x90,0x00,0x20,0x08,
++   0x06,0xc6,0x18,0x80,0x41,0xd7,0x55,0xd1,0x88,0x41,0x02,0x80,0x20,0x18,0x20,0x63,0x30,0x79,0x5e,0xc6,0x8c,0x18,0x24,0x00,
++   0x08,0x82,0x01,0x32,0x06,0x93,0xe7,0x51,0xcb,0x88,0x41,0x02,0x80,0x20,0x18,0x20,0x63,0x30,0x79,0xde,0xa5,0x8c,0x18,0x24,
++   0x00,0x08,0x82,0x01,0x32,0x06,0x93,0xe7,0x59,0xc9,0x88,0x41,0x02,0x80,0x20,0x18,0x20,0x63,0x30,0x89,0x81,0x97,0x41,0x23,
++   0x06,0x09,0x00,0x82,0x60,0x80,0x8c,0xc1,0x24,0x06,0x1e,0xf5,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0x32,0x06,0x93,0x18,0x78,
++   0x97,0x33,0x62,0x90,0x00,0x20,0x08,0x06,0xc8,0x18,0x4c,0x62,0xe0,0x59,0xcd,0x88,0x41,0x02,0x80,0x20,0x18,0x20,0x63,0x30,
++   0x6d,0x5e,0x86,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0x32,0x06,0xd3,0xe6,0x51,0xc7,0x88,0x41,0x02,0x80,0x20,0x18,0x20,0x63,
++   0x30,0x6d,0xde,0x65,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0x32,0x06,0xd3,0xe6,0x59,0xc5,0x88,0x41,0x02,0x80,0x20,0x18,0x20,
++   0x63,0x30,0x75,0x5e,0x46,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0x32,0x06,0x53,0xe7,0x51,0xc3,0x88,0x41,0x02,0x80,0x20,0x18,
++   0x20,0x63,0x30,0x75,0xde,0x25,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0x32,0x06,0x53,0xe7,0x59,0xc1,0x88,0x41,0x02,0x80,0x20,
++   0x18,0x20,0x63,0x30,0x85,0x81,0x97,0x11,0x23,0x06,0x09,0x00,0x82,0x60,0x80,0x8c,0xc1,0x14,0x06,0x1e,0x35,0x8c,0x18,0x24,
++   0x00,0x08,0x82,0x01,0x32,0x06,0x53,0x18,0x78,0x97,0x30,0x62,0x90,0x00,0x20,0x08,0x06,0xc8,0x18,0x4c,0x61,0xe0,0x59,0x11,
++   0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++};
++static const unsigned char vitox_xbsc_sub_ps[3376] = {
++   0x44,0x58,0x42,0x43,0xd7,0x07,0x5e,0xfb,0x91,0x84,0xd7,0xa9,0x55,0x35,0x0c,0x34,0x5f,0x17,0x19,0x77,0x01,0x00,0x00,0x00,
++   0x30,0x0d,0x00,0x00,0x07,0x00,0x00,0x00,0x3c,0x00,0x00,0x00,0x4c,0x00,0x00,0x00,0xe8,0x00,0x00,0x00,0x24,0x01,0x00,0x00,
++   0x40,0x02,0x00,0x00,0x48,0x07,0x00,0x00,0x64,0x07,0x00,0x00,0x53,0x46,0x49,0x30,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x49,0x53,0x47,0x31,0x94,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x88,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x88,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,
++   0x01,0x00,0x00,0x00,0x0f,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x88,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x88,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x0f,0x0f,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x00,0x00,0x00,0x4f,0x53,0x47,0x31,0x34,0x00,0x00,0x00,
++   0x01,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x28,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x40,0x00,0x00,0x00,
++   0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x53,0x56,0x5f,0x54,0x61,0x72,0x67,0x65,
++   0x74,0x00,0x00,0x00,0x50,0x53,0x56,0x30,0x14,0x01,0x00,0x00,0x34,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0x04,0x01,0x00,0x04,
++   0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x25,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x2c,0x00,0x00,0x00,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,
++   0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x54,0x45,0x58,0x43,0x4f,0x4f,0x52,0x44,0x00,0x6d,0x61,0x69,0x6e,0x00,0x00,0x00,
++   0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x10,0x00,0x00,0x00,
++   0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x44,0x00,0x03,0x02,0x00,0x00,0x0a,0x00,0x00,0x00,0x01,0x00,0x00,0x00,
++   0x01,0x01,0x44,0x00,0x03,0x02,0x00,0x00,0x13,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x01,0x02,0x44,0x00,0x03,0x02,0x00,0x00,
++   0x1c,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x01,0x03,0x44,0x00,0x03,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x01,0x00,0x44,0x10,0x03,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,
++   0x05,0x00,0x00,0x00,0x0a,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x08,0x00,0x00,0x00,
++   0x53,0x54,0x41,0x54,0x00,0x05,0x00,0x00,0x64,0x00,0x00,0x00,0x40,0x01,0x00,0x00,0x44,0x58,0x49,0x4c,0x04,0x01,0x00,0x00,
++   0x10,0x00,0x00,0x00,0xe8,0x04,0x00,0x00,0x42,0x43,0xc0,0xde,0x21,0x0c,0x00,0x00,0x37,0x01,0x00,0x00,0x0b,0x82,0x20,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x00,0x00,0x00,0x07,0x81,0x23,0x91,0x41,0xc8,0x04,0x49,0x06,0x10,0x32,0x39,0x92,0x01,0x84,0x0c,
++   0x25,0x05,0x08,0x19,0x1e,0x04,0x8b,0x62,0x80,0x10,0x45,0x02,0x42,0x92,0x0b,0x42,0x84,0x10,0x32,0x14,0x38,0x08,0x18,0x4b,
++   0x0a,0x32,0x42,0x88,0x48,0x90,0x14,0x20,0x43,0x46,0x88,0xa5,0x00,0x19,0x32,0x42,0xe4,0x48,0x0e,0x90,0x11,0x22,0xc4,0x50,
++   0x41,0x51,0x81,0x8c,0xe1,0x83,0xe5,0x8a,0x04,0x21,0x46,0x06,0x51,0x18,0x00,0x00,0x06,0x00,0x00,0x00,0x1b,0x8c,0xe0,0xff,
++   0xff,0xff,0xff,0x07,0x40,0x02,0xa8,0x0d,0x84,0xf0,0xff,0xff,0xff,0xff,0x03,0x20,0x01,0x00,0x00,0x00,0x49,0x18,0x00,0x00,
++   0x02,0x00,0x00,0x00,0x13,0x82,0x60,0x42,0x20,0x00,0x00,0x00,0x89,0x20,0x00,0x00,0x0f,0x00,0x00,0x00,0x32,0x22,0x08,0x09,
++   0x20,0x64,0x85,0x04,0x13,0x22,0xa4,0x84,0x04,0x13,0x22,0xe3,0x84,0xa1,0x90,0x14,0x12,0x4c,0x88,0x8c,0x0b,0x84,0x84,0x4c,
++   0x10,0x30,0x23,0x00,0x25,0x00,0x8a,0x19,0x80,0x39,0x02,0x30,0x98,0x23,0x40,0x8a,0x31,0x44,0x54,0x44,0x56,0x0c,0x20,0xa2,
++   0x1a,0xc2,0x81,0x80,0x94,0x20,0x00,0x00,0x13,0x14,0x72,0xc0,0x87,0x74,0x60,0x87,0x36,0x68,0x87,0x79,0x68,0x03,0x72,0xc0,
++   0x87,0x0d,0xaf,0x50,0x0e,0x6d,0xd0,0x0e,0x7a,0x50,0x0e,0x6d,0x00,0x0f,0x7a,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,
++   0x90,0x0e,0x71,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x78,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x71,0x60,0x07,0x7a,
++   0x30,0x07,0x72,0xd0,0x06,0xe9,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x76,0x40,0x07,0x7a,0x60,0x07,0x74,
++   0xd0,0x06,0xe6,0x10,0x07,0x76,0xa0,0x07,0x73,0x20,0x07,0x6d,0x60,0x0e,0x73,0x20,0x07,0x7a,0x30,0x07,0x72,0xd0,0x06,0xe6,
++   0x60,0x07,0x74,0xa0,0x07,0x76,0x40,0x07,0x6d,0xe0,0x0e,0x78,0xa0,0x07,0x71,0x60,0x07,0x7a,0x30,0x07,0x72,0xa0,0x07,0x76,
++   0x40,0x07,0x43,0x9e,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x86,0x3c,0x06,0x10,0x00,0x01,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x0c,0x79,0x10,0x20,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xc8,0x02,0x01,0x0f,0x00,0x00,0x00,
++   0x32,0x1e,0x98,0x14,0x19,0x11,0x4c,0x90,0x8c,0x09,0x26,0x47,0xc6,0x04,0x43,0xa2,0x12,0x28,0x84,0x11,0x80,0x62,0x28,0x83,
++   0xf2,0x28,0x82,0xc2,0x28,0x9f,0xe2,0xa0,0x2a,0x89,0x11,0x80,0x22,0x28,0x84,0x02,0xa1,0x1d,0x4b,0x82,0x88,0x40,0x20,0x90,
++   0x42,0x01,0x80,0x40,0x20,0x90,0x40,0x20,0x10,0x00,0x00,0x00,0x79,0x18,0x00,0x00,0x69,0x00,0x00,0x00,0x1a,0x03,0x4c,0x90,
++   0x46,0x02,0x13,0xc4,0x8e,0x0c,0x6f,0xec,0xed,0x4d,0x0c,0x24,0xc6,0x25,0xc7,0x45,0xc6,0x06,0x26,0xc7,0xa5,0x06,0x04,0x05,
++   0x26,0x46,0xcc,0x46,0x26,0x8c,0x8c,0xe6,0x26,0x65,0x43,0x10,0x4c,0x10,0x88,0x61,0x82,0x40,0x10,0x1b,0x84,0x81,0x98,0x20,
++   0x10,0xc5,0x06,0xc1,0x30,0x28,0xc0,0xcd,0x4d,0x10,0x08,0x63,0xc3,0x80,0x24,0xc4,0x04,0x41,0x00,0x36,0x00,0x1b,0x06,0x83,
++   0x61,0x36,0x04,0xcd,0x86,0x61,0x58,0x9c,0x09,0xc2,0x22,0x6d,0x08,0x20,0x12,0x6d,0x61,0x69,0x6e,0x44,0xa8,0x8a,0xb0,0x86,
++   0x9e,0x9e,0xa4,0x88,0x26,0x08,0x45,0x33,0x41,0x28,0x9c,0x0d,0x81,0x31,0x41,0x28,0x9e,0x09,0x42,0x01,0x4d,0x10,0x88,0x63,
++   0x82,0x40,0x20,0x1b,0x84,0x4c,0xdb,0xb0,0x18,0x13,0x55,0x59,0xd7,0x80,0x19,0xd5,0xb6,0x21,0x18,0x36,0x08,0x59,0xb6,0x61,
++   0x19,0x26,0xaa,0xea,0xae,0x01,0x1b,0x2a,0x6f,0x82,0x40,0x24,0x1b,0x02,0x30,0xd8,0xb0,0x80,0xc1,0x44,0x55,0x61,0x70,0x0d,
++   0x18,0x18,0x54,0xdb,0x86,0x20,0xdb,0xb0,0x64,0x13,0x55,0x8d,0xc1,0x35,0x60,0x59,0xb5,0x6d,0x20,0xb8,0x4f,0x0c,0xc8,0x80,
++   0xc9,0x94,0xd5,0x17,0x55,0x98,0xdc,0x59,0x19,0xdd,0x04,0xa1,0x88,0x36,0x2c,0x86,0x19,0x50,0x67,0x60,0x55,0x03,0x66,0x54,
++   0xdb,0x86,0x00,0x0d,0x36,0x0c,0x65,0x90,0x06,0xc0,0x86,0x62,0x91,0xd4,0x00,0x00,0x68,0x98,0xb1,0xbd,0x85,0xd1,0xcd,0x4d,
++   0x10,0x08,0x85,0x45,0x9a,0xdb,0x1c,0xdd,0xdc,0x04,0x81,0x58,0x68,0xcc,0xa5,0x9d,0x7d,0xb1,0x91,0x4d,0x10,0x08,0x86,0xc6,
++   0x5c,0xda,0xd9,0xd7,0x1c,0xdd,0x06,0x84,0x0d,0xda,0xc0,0x0d,0xde,0x00,0x0e,0xe2,0x40,0x0e,0x88,0x2a,0x6c,0x6c,0x76,0x6d,
++   0x2e,0x69,0x64,0x65,0x6e,0x74,0x53,0x82,0xa0,0x0a,0x19,0x9e,0x8b,0x5d,0x99,0xdc,0x5c,0xda,0x9b,0xdb,0x94,0x80,0x68,0x42,
++   0x86,0xe7,0x62,0x17,0xc6,0x66,0x57,0x26,0x37,0x25,0x30,0xea,0x90,0xe1,0xb9,0xcc,0xa1,0x85,0x91,0x95,0xc9,0x35,0xbd,0x91,
++   0x95,0xb1,0x4d,0x09,0x92,0x4a,0x64,0x78,0x2e,0x74,0x79,0x70,0x65,0x41,0x6e,0x6e,0x6f,0x74,0x61,0x74,0x69,0x6f,0x6e,0x73,
++   0x53,0x02,0xa7,0x0e,0x19,0x9e,0x8b,0x5d,0x5a,0xd9,0x5d,0x12,0xd9,0x14,0x5d,0x18,0x5d,0xd9,0x94,0x00,0xaa,0x43,0x86,0xe7,
++   0x52,0xe6,0x46,0x27,0x97,0x07,0xf5,0x96,0xe6,0x46,0x37,0x37,0x25,0x50,0x83,0x2e,0x64,0x78,0x2e,0x63,0x6f,0x75,0x6e,0x74,
++   0x65,0x72,0x73,0x53,0x02,0x39,0x00,0x00,0x79,0x18,0x00,0x00,0x4c,0x00,0x00,0x00,0x33,0x08,0x80,0x1c,0xc4,0xe1,0x1c,0x66,
++   0x14,0x01,0x3d,0x88,0x43,0x38,0x84,0xc3,0x8c,0x42,0x80,0x07,0x79,0x78,0x07,0x73,0x98,0x71,0x0c,0xe6,0x00,0x0f,0xed,0x10,
++   0x0e,0xf4,0x80,0x0e,0x33,0x0c,0x42,0x1e,0xc2,0xc1,0x1d,0xce,0xa1,0x1c,0x66,0x30,0x05,0x3d,0x88,0x43,0x38,0x84,0x83,0x1b,
++   0xcc,0x03,0x3d,0xc8,0x43,0x3d,0x8c,0x03,0x3d,0xcc,0x78,0x8c,0x74,0x70,0x07,0x7b,0x08,0x07,0x79,0x48,0x87,0x70,0x70,0x07,
++   0x7a,0x70,0x03,0x76,0x78,0x87,0x70,0x20,0x87,0x19,0xcc,0x11,0x0e,0xec,0x90,0x0e,0xe1,0x30,0x0f,0x6e,0x30,0x0f,0xe3,0xf0,
++   0x0e,0xf0,0x50,0x0e,0x33,0x10,0xc4,0x1d,0xde,0x21,0x1c,0xd8,0x21,0x1d,0xc2,0x61,0x1e,0x66,0x30,0x89,0x3b,0xbc,0x83,0x3b,
++   0xd0,0x43,0x39,0xb4,0x03,0x3c,0xbc,0x83,0x3c,0x84,0x03,0x3b,0xcc,0xf0,0x14,0x76,0x60,0x07,0x7b,0x68,0x07,0x37,0x68,0x87,
++   0x72,0x68,0x07,0x37,0x80,0x87,0x70,0x90,0x87,0x70,0x60,0x07,0x76,0x28,0x07,0x76,0xf8,0x05,0x76,0x78,0x87,0x77,0x80,0x87,
++   0x5f,0x08,0x87,0x71,0x18,0x87,0x72,0x98,0x87,0x79,0x98,0x81,0x2c,0xee,0xf0,0x0e,0xee,0xe0,0x0e,0xf5,0xc0,0x0e,0xec,0x30,
++   0x03,0x62,0xc8,0xa1,0x1c,0xe4,0xa1,0x1c,0xcc,0xa1,0x1c,0xe4,0xa1,0x1c,0xdc,0x61,0x1c,0xca,0x21,0x1c,0xc4,0x81,0x1d,0xca,
++   0x61,0x06,0xd6,0x90,0x43,0x39,0xc8,0x43,0x39,0x98,0x43,0x39,0xc8,0x43,0x39,0xb8,0xc3,0x38,0x94,0x43,0x38,0x88,0x03,0x3b,
++   0x94,0xc3,0x2f,0xbc,0x83,0x3c,0xfc,0x82,0x3b,0xd4,0x03,0x3b,0xb0,0xc3,0x0c,0xc4,0x21,0x07,0x7c,0x70,0x03,0x7a,0x28,0x87,
++   0x76,0x80,0x87,0x19,0xd1,0x43,0x0e,0xf8,0xe0,0x06,0xe4,0x20,0x0e,0xe7,0xe0,0x06,0xf6,0x10,0x0e,0xf2,0xc0,0x0e,0xe1,0x90,
++   0x0f,0xef,0x50,0x0f,0xf4,0x00,0x00,0x00,0x71,0x20,0x00,0x00,0x0b,0x00,0x00,0x00,0x16,0x30,0x0d,0x97,0xef,0x3c,0xfe,0xe2,
++   0x00,0x83,0xd8,0x3c,0xd4,0xe4,0x17,0xb7,0x6d,0x02,0xd5,0x70,0xf9,0xce,0xe3,0x4b,0x93,0x13,0x11,0x28,0x35,0x3d,0xd4,0xe4,
++   0x17,0xb7,0x6d,0x00,0x04,0x03,0x20,0x0d,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x48,0x41,0x53,0x48,0x14,0x00,0x00,0x00,
++   0x00,0x00,0x00,0x00,0x00,0xc5,0x9f,0x41,0xb1,0x30,0x91,0xd1,0x69,0x2b,0xb3,0x19,0x22,0xa3,0xda,0x30,0x44,0x58,0x49,0x4c,
++   0xc4,0x05,0x00,0x00,0x64,0x00,0x00,0x00,0x71,0x01,0x00,0x00,0x44,0x58,0x49,0x4c,0x04,0x01,0x00,0x00,0x10,0x00,0x00,0x00,
++   0xac,0x05,0x00,0x00,0x42,0x43,0xc0,0xde,0x21,0x0c,0x00,0x00,0x68,0x01,0x00,0x00,0x0b,0x82,0x20,0x00,0x02,0x00,0x00,0x00,
++   0x13,0x00,0x00,0x00,0x07,0x81,0x23,0x91,0x41,0xc8,0x04,0x49,0x06,0x10,0x32,0x39,0x92,0x01,0x84,0x0c,0x25,0x05,0x08,0x19,
++   0x1e,0x04,0x8b,0x62,0x80,0x10,0x45,0x02,0x42,0x92,0x0b,0x42,0x84,0x10,0x32,0x14,0x38,0x08,0x18,0x4b,0x0a,0x32,0x42,0x88,
++   0x48,0x90,0x14,0x20,0x43,0x46,0x88,0xa5,0x00,0x19,0x32,0x42,0xe4,0x48,0x0e,0x90,0x11,0x22,0xc4,0x50,0x41,0x51,0x81,0x8c,
++   0xe1,0x83,0xe5,0x8a,0x04,0x21,0x46,0x06,0x51,0x18,0x00,0x00,0x06,0x00,0x00,0x00,0x1b,0x8c,0xe0,0xff,0xff,0xff,0xff,0x07,
++   0x40,0x02,0xa8,0x0d,0x84,0xf0,0xff,0xff,0xff,0xff,0x03,0x20,0x01,0x00,0x00,0x00,0x49,0x18,0x00,0x00,0x02,0x00,0x00,0x00,
++   0x13,0x82,0x60,0x42,0x20,0x00,0x00,0x00,0x89,0x20,0x00,0x00,0x0f,0x00,0x00,0x00,0x32,0x22,0x08,0x09,0x20,0x64,0x85,0x04,
++   0x13,0x22,0xa4,0x84,0x04,0x13,0x22,0xe3,0x84,0xa1,0x90,0x14,0x12,0x4c,0x88,0x8c,0x0b,0x84,0x84,0x4c,0x10,0x30,0x23,0x00,
++   0x25,0x00,0x8a,0x19,0x80,0x39,0x02,0x30,0x98,0x23,0x40,0x8a,0x31,0x44,0x54,0x44,0x56,0x0c,0x20,0xa2,0x1a,0xc2,0x81,0x80,
++   0x94,0x20,0x00,0x00,0x13,0x14,0x72,0xc0,0x87,0x74,0x60,0x87,0x36,0x68,0x87,0x79,0x68,0x03,0x72,0xc0,0x87,0x0d,0xaf,0x50,
++   0x0e,0x6d,0xd0,0x0e,0x7a,0x50,0x0e,0x6d,0x00,0x0f,0x7a,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x71,0xa0,
++   0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x78,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x71,0x60,0x07,0x7a,0x30,0x07,0x72,0xd0,
++   0x06,0xe9,0x30,0x07,0x72,0xa0,0x07,0x73,0x20,0x07,0x6d,0x90,0x0e,0x76,0x40,0x07,0x7a,0x60,0x07,0x74,0xd0,0x06,0xe6,0x10,
++   0x07,0x76,0xa0,0x07,0x73,0x20,0x07,0x6d,0x60,0x0e,0x73,0x20,0x07,0x7a,0x30,0x07,0x72,0xd0,0x06,0xe6,0x60,0x07,0x74,0xa0,
++   0x07,0x76,0x40,0x07,0x6d,0xe0,0x0e,0x78,0xa0,0x07,0x71,0x60,0x07,0x7a,0x30,0x07,0x72,0xa0,0x07,0x76,0x40,0x07,0x43,0x9e,
++   0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x86,0x3c,0x06,0x10,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++   0x0c,0x79,0x10,0x20,0x00,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xc8,0x02,0x01,0x0e,0x00,0x00,0x00,0x32,0x1e,0x98,0x14,
++   0x19,0x11,0x4c,0x90,0x8c,0x09,0x26,0x47,0xc6,0x04,0x43,0xa2,0x12,0x28,0x84,0x92,0x28,0x86,0x11,0x80,0x32,0x28,0x8f,0x22,
++   0xa0,0x2a,0x89,0x11,0x80,0x22,0x28,0x84,0x02,0xa1,0x1d,0x4b,0x82,0x88,0x40,0x20,0x90,0x42,0x01,0x80,0x40,0x20,0x90,0x40,
++   0x20,0x10,0x00,0x00,0x79,0x18,0x00,0x00,0x50,0x00,0x00,0x00,0x1a,0x03,0x4c,0x90,0x46,0x02,0x13,0xc4,0x8e,0x0c,0x6f,0xec,
++   0xed,0x4d,0x0c,0x24,0xc6,0x25,0xc7,0x45,0xc6,0x06,0x26,0xc7,0xa5,0x06,0x04,0x05,0x26,0x46,0xcc,0x46,0x26,0x8c,0x8c,0xe6,
++   0x26,0x65,0x43,0x10,0x4c,0x10,0x88,0x61,0x82,0x40,0x10,0x1b,0x84,0x81,0x98,0x20,0x10,0xc5,0x06,0x61,0x30,0x28,0xc0,0xcd,
++   0x4d,0x10,0x08,0x63,0xc3,0x80,0x24,0xc4,0x04,0x61,0x81,0x36,0x04,0xcb,0x04,0x41,0x00,0x48,0xb4,0x85,0xa5,0xb9,0x4d,0x10,
++   0x88,0x83,0x08,0x55,0x11,0xd6,0xd0,0xd3,0x93,0x14,0xd1,0x04,0xa1,0x58,0x26,0x08,0x05,0xb3,0x21,0x78,0x26,0x08,0x45,0x33,
++   0x41,0x28,0x9c,0x09,0x02,0x81,0x4c,0x10,0x88,0x64,0x83,0x60,0x5d,0x1b,0x96,0x07,0x8a,0xa4,0x89,0x1a,0xaa,0x47,0xc2,0x36,
++   0x04,0xc3,0x06,0xc1,0xb2,0x36,0x2c,0x03,0x14,0x49,0x1a,0x35,0x54,0x83,0xb4,0x4d,0x10,0x08,0x65,0x43,0xd0,0x6d,0x58,0x3a,
++   0x28,0x92,0x3c,0x6a,0xa8,0x3a,0x09,0xdb,0x10,0x58,0x1b,0x16,0x0b,0x8a,0x24,0x30,0xa0,0x86,0xca,0x92,0xb0,0x0d,0x44,0xc6,
++   0x7d,0x61,0xc0,0x64,0xca,0xea,0x8b,0x2a,0x4c,0xee,0xac,0x8c,0x6e,0x82,0x50,0x3c,0x1b,0x96,0x67,0x0c,0x22,0x32,0x98,0xa4,
++   0xa1,0x7a,0x24,0x6c,0x43,0x50,0x06,0x1b,0x06,0x31,0x30,0x03,0x60,0x43,0xd1,0x38,0x67,0x00,0x00,0x55,0xd8,0xd8,0xec,0xda,
++   0x5c,0xd2,0xc8,0xca,0xdc,0xe8,0xa6,0x04,0x41,0x15,0x32,0x3c,0x17,0xbb,0x32,0xb9,0xb9,0xb4,0x37,0xb7,0x29,0x01,0xd1,0x84,
++   0x0c,0xcf,0xc5,0x2e,0x8c,0xcd,0xae,0x4c,0x6e,0x4a,0x60,0xd4,0x21,0xc3,0x73,0x99,0x43,0x0b,0x23,0x2b,0x93,0x6b,0x7a,0x23,
++   0x2b,0x63,0x9b,0x12,0x24,0x75,0xc8,0xf0,0x5c,0xec,0xd2,0xca,0xee,0x92,0xc8,0xa6,0xe8,0xc2,0xe8,0xca,0xa6,0x04,0x4b,0x1d,
++   0x32,0x3c,0x97,0x32,0x37,0x3a,0xb9,0x3c,0xa8,0xb7,0x34,0x37,0xba,0xb9,0x29,0xc1,0x19,0x00,0x00,0x00,0x79,0x18,0x00,0x00,
++   0x4c,0x00,0x00,0x00,0x33,0x08,0x80,0x1c,0xc4,0xe1,0x1c,0x66,0x14,0x01,0x3d,0x88,0x43,0x38,0x84,0xc3,0x8c,0x42,0x80,0x07,
++   0x79,0x78,0x07,0x73,0x98,0x71,0x0c,0xe6,0x00,0x0f,0xed,0x10,0x0e,0xf4,0x80,0x0e,0x33,0x0c,0x42,0x1e,0xc2,0xc1,0x1d,0xce,
++   0xa1,0x1c,0x66,0x30,0x05,0x3d,0x88,0x43,0x38,0x84,0x83,0x1b,0xcc,0x03,0x3d,0xc8,0x43,0x3d,0x8c,0x03,0x3d,0xcc,0x78,0x8c,
++   0x74,0x70,0x07,0x7b,0x08,0x07,0x79,0x48,0x87,0x70,0x70,0x07,0x7a,0x70,0x03,0x76,0x78,0x87,0x70,0x20,0x87,0x19,0xcc,0x11,
++   0x0e,0xec,0x90,0x0e,0xe1,0x30,0x0f,0x6e,0x30,0x0f,0xe3,0xf0,0x0e,0xf0,0x50,0x0e,0x33,0x10,0xc4,0x1d,0xde,0x21,0x1c,0xd8,
++   0x21,0x1d,0xc2,0x61,0x1e,0x66,0x30,0x89,0x3b,0xbc,0x83,0x3b,0xd0,0x43,0x39,0xb4,0x03,0x3c,0xbc,0x83,0x3c,0x84,0x03,0x3b,
++   0xcc,0xf0,0x14,0x76,0x60,0x07,0x7b,0x68,0x07,0x37,0x68,0x87,0x72,0x68,0x07,0x37,0x80,0x87,0x70,0x90,0x87,0x70,0x60,0x07,
++   0x76,0x28,0x07,0x76,0xf8,0x05,0x76,0x78,0x87,0x77,0x80,0x87,0x5f,0x08,0x87,0x71,0x18,0x87,0x72,0x98,0x87,0x79,0x98,0x81,
++   0x2c,0xee,0xf0,0x0e,0xee,0xe0,0x0e,0xf5,0xc0,0x0e,0xec,0x30,0x03,0x62,0xc8,0xa1,0x1c,0xe4,0xa1,0x1c,0xcc,0xa1,0x1c,0xe4,
++   0xa1,0x1c,0xdc,0x61,0x1c,0xca,0x21,0x1c,0xc4,0x81,0x1d,0xca,0x61,0x06,0xd6,0x90,0x43,0x39,0xc8,0x43,0x39,0x98,0x43,0x39,
++   0xc8,0x43,0x39,0xb8,0xc3,0x38,0x94,0x43,0x38,0x88,0x03,0x3b,0x94,0xc3,0x2f,0xbc,0x83,0x3c,0xfc,0x82,0x3b,0xd4,0x03,0x3b,
++   0xb0,0xc3,0x0c,0xc4,0x21,0x07,0x7c,0x70,0x03,0x7a,0x28,0x87,0x76,0x80,0x87,0x19,0xd1,0x43,0x0e,0xf8,0xe0,0x06,0xe4,0x20,
++   0x0e,0xe7,0xe0,0x06,0xf6,0x10,0x0e,0xf2,0xc0,0x0e,0xe1,0x90,0x0f,0xef,0x50,0x0f,0xf4,0x00,0x00,0x00,0x71,0x20,0x00,0x00,
++   0x0b,0x00,0x00,0x00,0x16,0x30,0x0d,0x97,0xef,0x3c,0xfe,0xe2,0x00,0x83,0xd8,0x3c,0xd4,0xe4,0x17,0xb7,0x6d,0x02,0xd5,0x70,
++   0xf9,0xce,0xe3,0x4b,0x93,0x13,0x11,0x28,0x35,0x3d,0xd4,0xe4,0x17,0xb7,0x6d,0x00,0x04,0x03,0x20,0x0d,0x00,0x00,0x00,0x00,
++   0x61,0x20,0x00,0x00,0x49,0x00,0x00,0x00,0x13,0x04,0x41,0x2c,0x10,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x44,0x33,0x00,0xa5,
++   0x40,0x55,0x02,0x65,0x00,0x00,0x00,0x00,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x50,0x51,0xe3,0x24,0xc4,0x88,0x41,0x02,0x80,
++   0x20,0x18,0x18,0x95,0xe4,0x3c,0x43,0x31,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0x35,0x3d,0x90,0x62,0x8c,0x18,0x24,0x00,0x08,
++   0x82,0x81,0x71,0x51,0x50,0x44,0x1c,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x60,0xd5,0x23,0x35,0xc8,0x88,0x41,0x02,0x80,0x20,
++   0x18,0x18,0x99,0x05,0x4d,0x47,0x32,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0x76,0x45,0x94,0xa3,0x8c,0x18,0x24,0x00,0x08,0x82,
++   0x81,0xb1,0x61,0x52,0x85,0x2c,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x70,0x99,0x66,0x45,0xcc,0x88,0x41,0x02,0x80,0x20,0x18,
++   0x18,0x9d,0xb6,0x5d,0x4b,0x33,0x62,0x90,0x00,0x20,0x08,0x06,0x86,0xb7,0x61,0xd8,0xe4,0x8c,0x18,0x24,0x00,0x08,0x82,0x81,
++   0xf1,0x71,0x59,0xd6,0x3c,0x23,0x06,0x09,0x00,0x82,0x60,0x60,0x80,0x41,0xa7,0x69,0x14,0x34,0x62,0x90,0x00,0x20,0x08,0x06,
++   0x46,0x18,0x78,0xdb,0xe6,0x44,0x46,0x28,0xf2,0x31,0x42,0x91,0x8f,0x11,0x8a,0x7c,0x8c,0x50,0xe4,0x63,0x8a,0x04,0x1f,0x0b,
++   0x0a,0xf8,0xd8,0x32,0xc1,0xc7,0x02,0x03,0x3e,0xe6,0x50,0xf0,0xb1,0xe0,0x80,0x8f,0x3d,0x15,0x7c,0x2c,0x40,0xe0,0x33,0x62,
++   0x90,0x00,0x20,0x08,0x06,0x48,0x1b,0x74,0x68,0x80,0x06,0x63,0x70,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0xd2,0x06,0x1d,0x1a,
++   0xa0,0x01,0x57,0x8c,0x18,0x24,0x00,0x08,0x82,0x01,0xd2,0x06,0x1d,0x1a,0xa0,0x81,0x18,0x0c,0x23,0x06,0x09,0x00,0x82,0x60,
++   0x80,0xb4,0x41,0x87,0x06,0x68,0xb0,0x05,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
++};
+diff --git a/src/util/u_debug.c b/src/util/u_debug.c
+index 45ea231..38c3b2e 100644
+--- a/src/util/u_debug.c
++++ b/src/util/u_debug.c
+@@ -87,7 +87,7 @@ debug_disable_win32_error_dialogs(void)
+     */
+    UINT uMode = SetErrorMode(0);
+    SetErrorMode(uMode);
+-#ifndef _GAMING_XBOX
++#if !defined(_GAMING_XBOX) && !defined(VITOX_UWP) /* Vitox: SEM_* are desktop-only, as on Xbox GDK */
+    if (uMode & SEM_FAILCRITICALERRORS) {
+       /* Disable assertion failure message box.
+        * http://msdn.microsoft.com/en-us/library/sas1dkb2.aspx
+diff --git a/src/util/u_debug_symbol.c b/src/util/u_debug_symbol.c
+index 5f8da42..4749387 100644
+--- a/src/util/u_debug_symbol.c
++++ b/src/util/u_debug_symbol.c
+@@ -42,7 +42,8 @@
+ #include "util/hash_table.h"
+ 
+ 
+-#if DETECT_OS_WINDOWS
++/* Vitox (WindowsStore): DbgHelp is desktop-only; addresses are printed instead (as on other OSes). */
++#if DETECT_OS_WINDOWS && !defined(VITOX_UWP)
+ 
+ #include <windows.h>
+ #include <stddef.h>
+@@ -238,7 +239,7 @@ debug_symbol_name_dbghelp(const void *addr, char* buf, unsigned size)
+ void
+ debug_symbol_name(const void *addr, char* buf, unsigned size)
+ {
+-#if DETECT_OS_WINDOWS
++#if DETECT_OS_WINDOWS && !defined(VITOX_UWP)
+    if (debug_symbol_name_dbghelp(addr, buf, size)) {
+       return;
+    }
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 6929684..666b3d7 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -40,6 +40,63 @@
+ #include <directx/d3d12.h>
+ #include <dxguids/dxguids.h>
+ 
++#ifdef VITOX_UWP
++/* Vitox (WindowsStore / Xbox): this WSI presents through DirectComposition (CreateTargetForHwnd)
++ * or GDI, both desktop-only, and only to an HWND. A packaged CoreWindow app has neither, so the
++ * Win32 surface platform is not offered: the host owns presentation (its own D3D12 swapchain for
++ * the CoreWindow) and receives images through VK_KHR_external_memory_win32. These are the
++ * symbols wsi_common.c and the entrypoint table reference. */
++
++VKAPI_ATTR VkBool32 VKAPI_CALL
++wsi_GetPhysicalDeviceWin32PresentationSupportKHR(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex)
++{
++   return VK_FALSE;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateWin32SurfaceKHR(VkInstance _instance, const VkWin32SurfaceCreateInfoKHR *pCreateInfo,
++                          const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
++{
++   mesa_loge("Vitox UWP: VK_KHR_win32_surface is not available (no HWND / DirectComposition); "
++             "present through the host-owned CoreWindow swapchain");
++   return VK_ERROR_INITIALIZATION_FAILED;
++}
++
++void
++wsi_win32_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
++                          const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   vk_free2(&instance->alloc, pAllocator, icd_surface);
++}
++
++enum wsi_swapchain_blit_type
++wsi_dxgi_image_needs_blit(const struct wsi_device *wsi, const struct wsi_dxgi_image_params *params, VkDevice device)
++{
++   return WSI_SWAPCHAIN_NO_BLIT;
++}
++
++VkResult
++wsi_dxgi_configure_image(const struct wsi_swapchain *chain, const VkSwapchainCreateInfoKHR *pCreateInfo,
++                         const struct wsi_dxgi_image_params *params, struct wsi_image_info *info)
++{
++   return VK_ERROR_INITIALIZATION_FAILED;
++}
++
++VkResult
++wsi_win32_init_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc, VkPhysicalDevice physical_device)
++{
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_WIN32] = NULL;
++   return VK_SUCCESS;
++}
++
++void
++wsi_win32_finish_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc)
++{
++}
++
++#else /* !VITOX_UWP: upstream implementation, unchanged */
++
+ #include <dcomp.h>
+ 
+ #if defined(__GNUC__)
+@@ -1141,3 +1198,5 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+ 
+    vk_free(alloc, wsi);
+ }
++
++#endif /* VITOX_UWP */
