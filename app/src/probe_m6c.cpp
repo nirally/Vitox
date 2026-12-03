@@ -776,6 +776,10 @@ private:
         std::vector<uint8_t> pixels;
         const HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED); // WIC; RPC_E_CHANGED_MODE = already initialised
         const bool drawn = overlay_render_panel(panel_w_, panel_h_, k, pixels, panel_items_);
+        // 0.4.0.3: the same panel with DS4 hints (Cross / Circle), picked per frame by the controller used last
+        std::vector<uint8_t> pixels_ds4;
+        OverlayItemRect items_ds4[2]{};
+        const bool drawn_ds4 = drawn && overlay_render_panel(panel_w_, panel_h_, k, pixels_ds4, items_ds4, true) && pixels_ds4.size() == pixels.size();
         if (SUCCEEDED(ci))
             CoUninitialize();
         if (!drawn) {
@@ -836,23 +840,32 @@ private:
         td.SampleDesc.Count = 1;
         if (SUCCEEDED(hr))
             hr = d12_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), panel_tex_.put_void());
+        if (SUCCEEDED(hr) && drawn_ds4 && FAILED(d12_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                              __uuidof(ID3D12Resource), panel_tex_ds4_.put_void())))
+            panel_tex_ds4_ = nullptr; // 0.4.0.3: optional; the Xbox variant is used then
         D3D12_RESOURCE_DESC fd = td;
         fd.Width = w_;
         fd.Height = h_;
         if (SUCCEEDED(hr))
             hr = d12_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &fd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), frozen_.put_void());
-        D3D12_DESCRIPTOR_HEAP_DESC dh{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+        D3D12_DESCRIPTOR_HEAP_DESC dh{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE }; // 0.4.0.3: Xbox | DS4
         if (SUCCEEDED(hr))
             hr = d12_->CreateDescriptorHeap(&dh, __uuidof(ID3D12DescriptorHeap), overlay_srv_.put_void());
-        if (SUCCEEDED(hr))
-            d12_->CreateShaderResourceView(panel_tex_.get(), nullptr, overlay_srv_->GetCPUDescriptorHandleForHeapStart());
+        overlay_srv_step_ = d12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (SUCCEEDED(hr)) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = overlay_srv_->GetCPUDescriptorHandleForHeapStart();
+            d12_->CreateShaderResourceView(panel_tex_.get(), nullptr, h);
+            h.ptr += overlay_srv_step_;
+            d12_->CreateShaderResourceView(panel_tex_ds4_ ? panel_tex_ds4_.get() : panel_tex_.get(), nullptr, h);
+        }
         // upload: one placed footprint, row pitch aligned to 256
         const uint32_t row = panel_w_ * 4 * 4, pitch = (row + 255) & ~255u;
+        const UINT64 second = (static_cast<UINT64>(pitch) * panel_h_ + 511) & ~511ull; // 0.4.0.3: DS4 variant offset (placement alignment)
         com_ptr<ID3D12Resource> upload;
         D3D12_HEAP_PROPERTIES uh{ D3D12_HEAP_TYPE_UPLOAD };
         D3D12_RESOURCE_DESC bd{};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        bd.Width = static_cast<UINT64>(pitch) * panel_h_;
+        bd.Width = panel_tex_ds4_ ? second + static_cast<UINT64>(pitch) * panel_h_ : static_cast<UINT64>(pitch) * panel_h_;
         bd.Height = 1;
         bd.DepthOrArraySize = 1;
         bd.MipLevels = 1;
@@ -866,6 +879,9 @@ private:
         if (SUCCEEDED(hr)) {
             for (uint32_t y = 0; y < panel_h_; ++y)
                 memcpy(dst + static_cast<size_t>(pitch) * y, pixels.data() + static_cast<size_t>(row) * y, row);
+            if (panel_tex_ds4_)
+                for (uint32_t y = 0; y < panel_h_; ++y)
+                    memcpy(dst + second + static_cast<size_t>(pitch) * y, pixels_ds4.data() + static_cast<size_t>(row) * y, row);
             upload->Unmap(0, nullptr);
         }
         if (SUCCEEDED(hr))
@@ -880,6 +896,14 @@ private:
             D3D12_RESOURCE_BARRIER b{ D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
             b.Transition = { panel_tex_.get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
             overlay_list_->ResourceBarrier(1, &b);
+            if (panel_tex_ds4_) { // 0.4.0.3
+                D3D12_TEXTURE_COPY_LOCATION d2{ panel_tex_ds4_.get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+                D3D12_TEXTURE_COPY_LOCATION s2 = s;
+                s2.PlacedFootprint.Offset = second;
+                overlay_list_->CopyTextureRegion(&d2, 0, 0, 0, &s2, nullptr);
+                b.Transition.pResource = panel_tex_ds4_.get();
+                overlay_list_->ResourceBarrier(1, &b);
+            }
             hr = overlay_list_->Close();
         }
         if (SUCCEEDED(hr)) {
@@ -916,7 +940,10 @@ private:
         cl->SetGraphicsRootSignature(overlay_rs_.get());
         cl->SetPipelineState(overlay_pso_.get());
         cl->SetGraphicsRoot32BitConstants(0, 20, k, 0);
-        cl->SetGraphicsRootDescriptorTable(1, overlay_srv_->GetGPUDescriptorHandleForHeapStart());
+        D3D12_GPU_DESCRIPTOR_HANDLE panel = overlay_srv_->GetGPUDescriptorHandleForHeapStart();
+        if (panel_tex_ds4_ && host_pad_ds4_glyphs()) // 0.4.0.3: DS4 hints when the DS4 was used last
+            panel.ptr += overlay_srv_step_;
+        cl->SetGraphicsRootDescriptorTable(1, panel);
         cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cl->DrawInstanced(3, 1, 0, 0);
         ++overlay_frames_;
@@ -1128,6 +1155,8 @@ private:
     com_ptr<ID3D12PipelineState> overlay_pso_;
     com_ptr<ID3D12DescriptorHeap> overlay_srv_;
     com_ptr<ID3D12Resource> panel_tex_, frozen_;
+    com_ptr<ID3D12Resource> panel_tex_ds4_; // 0.4.0.3: the panel with DS4 hints (null = not built)
+    UINT overlay_srv_step_ = 0;
     com_ptr<ID3D12CommandAllocator> overlay_alloc_;
     com_ptr<ID3D12GraphicsCommandList> overlay_list_;
     OverlayItemRect panel_items_[2]{};

@@ -1,0 +1,14 @@
+[Unit]
+Description=Vitox DS4 bridge (DualShock 4 over Bluetooth -> UDP for Vitox)
+After=bluetooth.service network-online.target
+Wants=bluetooth.service network-online.target
+
+[Service]
+# root: reading /dev/input works for the input group too, but the lightbar sysfs files need root
+ExecStart=/usr/bin/python3 -u /opt/vitox-bridge/ds4bridge_pi.py run
+Restart=always
+RestartSec=2
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

@@ -62,7 +62,7 @@
       <ExceptionHandling>Async</ExceptionHandling>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <AdditionalOptions>/utf-8 /bigobj /permissive- %(AdditionalOptions)</AdditionalOptions>
-      <PreprocessorDefinitions>_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_UNICODE;UNICODE;VITOX_DS4=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>C:\Vitox\Vita3K\external\VulkanMemoryAllocator-Hpp\Vulkan-Headers\include;C:\Vitox\Vita3K\external\dynarmic\src;$(CoreOut)\vitox-patched;C:\Vitox\Vitox-M3\core-probe;C:\Vitox\Vitox-M3\compat;C:\Vitox\Vita3K\external\miniz;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
@@ -85,6 +85,8 @@
   <ItemGroup>
     <ClInclude Include="src\common.h" />
     <ClCompile Include="src\app.cpp" />
+    <ClCompile Include="src\ds4_bridge.cpp" />
+    <ClCompile Include="src\ds4_udp.cpp" />
     <ClCompile Include="src\ds4_stub.cpp" />
     <ClCompile Include="src\log.cpp" />
     <ClCompile Include="src\probe_api.cpp" />

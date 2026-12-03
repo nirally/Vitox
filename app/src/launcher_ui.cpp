@@ -233,8 +233,13 @@ struct LauncherUi::Impl {
     float page_anim = 1;
     int menu_sel = 0; // kMenuInput, kMenuGraphics, kMenuShaders, kMenuStats, kMenuLibrary, kMenuArtwork, kMenuAbout
     // 0.3.1.0: + DS4 Bridge after Input (eight rows)
+#if VITOX_DS4
+    static constexpr int kMenuInput = 0, kMenuDs4 = 1, kMenuGraphics = 2, kMenuShaders = 3, kMenuStats = 4, kMenuLibrary = 5, kMenuArtwork = 6,
+                         kMenuAbout = 7, kMenuRows = 8;
+#else // Vitox 0.4: no DS4 Bridge row (seven rows)
     static constexpr int kMenuInput = 0, kMenuDs4 = -1, kMenuGraphics = 1, kMenuShaders = 2, kMenuStats = 3, kMenuLibrary = 4, kMenuArtwork = 5,
                          kMenuAbout = 6, kMenuRows = 7;
+#endif
     int lib_force = -1; // prerender only: draw the Library page as if homebrew were shown (1) / hidden (0)
     // ---- 0.0.29.0 the USB installer (a modal over the library) ----
     std::unique_ptr<install::Installer> inst;
@@ -355,7 +360,7 @@ struct LauncherUi::Impl {
     std::wstring fp_return; // after "up": the entry to select again (the folder we came from)
     int shader_row = 0; // 0.0.28.3 Shader Compilation page: 0 = asynchronous compilation, 1 = pre-warm at launch
     int stats_row = 0; // 0.0.28.0 Statistics page: 0 = the toggle, 1 = the display mode
-    int ds4_row = 0;   // 0.3.1.0 DS4 Bridge page: 0 enable, 1 bridge, 2 rear touch, 3 debug overlay
+    int ds4_row = 0;   // 0.3.1.0 DS4 Bridge page: 0 enable, 1 bridge, 2 rear touch, 3 touch indicator (0.4.0.2), 4 debug overlay
     float ds4_discover_t = 0; // seconds since the page last asked for a discovery
     float gfx_thumb = -1; // animated slider thumb position 0..1 (-1 = snap on first draw)
     float gfx_bump = 0;   // 1 when an adjustment hits an end of the range, decays
@@ -893,15 +898,93 @@ struct LauncherUi::Impl {
         dc->FillRoundedRectangle({ R(x0, y0, x1, y1), r * k, r * k }, g.get());
     }
     // a controller button glyph + label; returns the width used
+    // ---- 0.4.0.2: DS4 button style for the hints (host_pad_ds4_glyphs: the DS4 was used last) ----
+    // face buttons: 0 Cross (A), 1 Circle (B), 2 Square (X), 3 Triangle (Y); -1 = not a face button
+    static int face_of(const wchar_t *g) {
+        if (!g || !g[0] || g[1])
+            return -1;
+        switch (g[0]) {
+        case L'A': return 0;
+        case L'B': return 1;
+        case L'X': return 2;
+        case L'Y': return 3;
+        default: return -1;
+        }
+    }
+    static uint32_t face_color(int f) {
+        static const uint32_t c[4] = { 0x7CB2F0, 0xFF6B7D, 0xF49BD8, 0x3FDDB0 }; // PlayStation blue, red, pink, green
+        return c[f & 3];
+    }
+    // the DS4 name of a non-face glyph (shoulders, triggers, Share / Options); the glyph itself otherwise
+    static const wchar_t *ds4_name(const wchar_t *g) {
+        if (!wcscmp(g, L"LB")) return L"L1";
+        if (!wcscmp(g, L"RB")) return L"R1";
+        if (!wcscmp(g, L"LT")) return L"L2";
+        if (!wcscmp(g, L"RT")) return L"R2";
+        if (!wcscmp(g, L"\u29C9")) return L"SHARE"; // (Options keeps its three-line icon: the DS4 button has it too)
+        return g;
+    }
+    // a PlayStation face symbol, outlined, centred at (cx, cy); s = half size
+    void face_symbol(float cx, float cy, float s, int f, D2D1_COLOR_F col, float w) {
+        brush->SetColor(col);
+        if (f == 0) {
+            dc->DrawLine({ (cx - s) * k, (cy - s) * k }, { (cx + s) * k, (cy + s) * k }, brush.get(), w * k, round_stroke.get());
+            dc->DrawLine({ (cx - s) * k, (cy + s) * k }, { (cx + s) * k, (cy - s) * k }, brush.get(), w * k, round_stroke.get());
+        } else if (f == 1) {
+            dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, s * 1.08f * k, s * 1.08f * k), brush.get(), w * k);
+        } else if (f == 2) {
+            dc->DrawRectangle(R(cx - s * 0.95f, cy - s * 0.95f, cx + s * 0.95f, cy + s * 0.95f), brush.get(), w * k);
+        } else {
+            com_ptr<ID2D1PathGeometry> g;
+            d2d_factory->CreatePathGeometry(g.put());
+            com_ptr<ID2D1GeometrySink> sink;
+            g->Open(sink.put());
+            const float h = s * 1.15f;
+            sink->BeginFigure({ cx * k, (cy - h) * k }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine({ (cx + h * 1.08f) * k, (cy + h * 0.78f) * k });
+            sink->AddLine({ (cx - h * 1.08f) * k, (cy + h * 0.78f) * k });
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            dc->DrawGeometry(g.get(), brush.get(), w * k, round_stroke.get());
+        }
+    }
+    // a round DS4 face button: dark disc, faint rim, coloured symbol
+    void ds4_face_badge(float cx, float cy, float r, int f, float a) {
+        brush->SetColor(rgba(0x17112A, 0.95f * a));
+        dc->FillEllipse(D2D1::Ellipse({ cx * k, cy * k }, r * k, r * k), brush.get());
+        brush->SetColor(rgba(0xFFFFFF, 0.22f * a));
+        dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, r * k, r * k), brush.get(), 1.2f * k);
+        face_symbol(cx, cy, r * 0.42f, f, rgba(face_color(f), a), std::max(2.0f, r * 0.15f));
+    }
+    // glyph_badge for button hints: DS4 style when the DS4 was used last
+    void hint_badge(float cx, float cy, float r, const wchar_t *g, uint32_t color, float a, float size = 0) {
+        if (host_pad_ds4_glyphs()) {
+            if (const int f = face_of(g); f >= 0)
+                return ds4_face_badge(cx, cy, r, f, a);
+            g = ds4_name(g);
+        }
+        glyph_badge(cx, cy, r, g, color, a, size);
+    }
+
     float button_hint(float x, float y, const wchar_t *glyph, const std::wstring &label, uint32_t ring, float alpha = 1.0f) {
         const float r = 17;
+        const bool ds4 = host_pad_ds4_glyphs();
+        if (ds4) {
+            if (const int f = face_of(glyph); f >= 0) {
+                ds4_face_badge(x + r, y + r, r, f, alpha);
+                const float lw = text(label, x + 2 * r + 12, y + 3, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xD9C9FF, alpha));
+                return 2 * r + 12 + lw + 34;
+            }
+            glyph = ds4_name(glyph);
+        }
         brush->SetColor(rgba(ring, 0.95f * alpha));
         const bool wide = wcslen(glyph) > 1;
+        const float pill = std::max(2 * r + 14, measure(glyph, 15.0f, DWRITE_FONT_WEIGHT_BOLD) + 22); // 0.4.0.2: fits "SHARE"
         if (wide)
-            dc->FillRoundedRectangle({ R(x, y, x + 2 * r + 14, y + 2 * r), r * k, r * k }, brush.get());
+            dc->FillRoundedRectangle({ R(x, y, x + pill, y + 2 * r), r * k, r * k }, brush.get());
         else
             dc->FillEllipse(D2D1::Ellipse({ (x + r) * k, (y + r) * k }, r * k, r * k), brush.get());
-        const float gw = wide ? 2 * r + 14 : 2 * r;
+        const float gw = wide ? pill : 2 * r;
         const float tw = measure(glyph, wide ? 15.0f : 19.0f, DWRITE_FONT_WEIGHT_BOLD);
         text(glyph, x + (gw - tw) / 2, y + (wide ? 7.0f : 4.5f), wide ? 15.0f : 19.0f, DWRITE_FONT_WEIGHT_BOLD, rgba(0xFFFFFF, alpha));
         const float lw = text(label, x + gw + 12, y + 3, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xD9C9FF, alpha));
@@ -1005,6 +1088,14 @@ struct LauncherUi::Impl {
             else if (dx && lib_row == 2)
                 sounds_set(dx > 0);
             break;
+#if VITOX_DS4
+        case Page::Ds4:
+            if (dy)
+                ds4_row = std::clamp(ds4_row + dy, 0, 4);
+            else if (dx)
+                ds4_change(dx);
+            break;
+#endif
         case Page::Stats:
             if (dy)
                 stats_row = std::clamp(stats_row + dy, 0, 1);
@@ -1044,7 +1135,7 @@ struct LauncherUi::Impl {
             stats_row = 0;
         if (p == Page::Shaders)
             shader_row = 0;
-        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library", "Ds4" };
+        static const char *const kNames[] = { "Menu", "Input", "Artwork", "Browser", "Graphics", "Stats", "Shaders", "Library", VITOX_DS4 ? "DS4 Bridge" : "Ds4" };
         static_assert(sizeof(kNames) / sizeof(kNames[0]) == static_cast<size_t>(Page::Ds4) + 1, "one name per Page"); // 0.3.1.0
         log_line(Log::Lifecycle, "launcher ui: settings page %s", kNames[static_cast<int>(p)]);
     }
@@ -1167,6 +1258,10 @@ struct LauncherUi::Impl {
                 restore_original(sgdb::Kind::Hero, &apps[art_sel - 1]);
             }
         }
+#if VITOX_DS4
+        if ((edge & kX) && zone == Zone::Content && tab == Tab::Settings && page == Page::Ds4 && ds4_row == 1)
+            start_edit(EditTarget::Ds4Ip, widen(ds4::settings().manual_ip));
+#endif
         if (edge & kX) {
             if (zone == Zone::Content && page == Page::Library && tab == Tab::Settings && lib_row == 1 && !library_install_folder().empty()) {
                 library_set_install_folder(std::wstring());
@@ -1209,6 +1304,12 @@ struct LauncherUi::Impl {
                         open_page(Page::Artwork);
                     else if (menu_sel == kMenuLibrary)
                         open_page(Page::Library);
+#if VITOX_DS4
+                    else if (menu_sel == kMenuDs4)
+                        open_page(Page::Ds4);
+                } else if (page == Page::Ds4) {
+                    ds4_press_a();
+#endif
                 } else if (page == Page::Library) {
                     if (lib_row == 0)
                         library_set(!library_show_homebrew());
@@ -1677,9 +1778,304 @@ struct LauncherUi::Impl {
         } else if (t == EditTarget::Search && !v.empty()) {
             br.term = v;
             browser_search();
+#if VITOX_DS4
+        } else if (t == EditTarget::Ds4Ip) {
+            ds4_set_manual(v);
+#endif
         }
     }
 
+#if VITOX_DS4
+    // ---------------------------------------------------------------- 0.3.1.0 Settings > DS4 Bridge
+    static bool valid_ipv4(const std::wstring &v) {
+        int parts = 0, num = -1, digits = 0;
+        for (size_t i = 0; i <= v.size(); ++i) {
+            if (i == v.size() || v[i] == L'.') {
+                if (num < 0 || num > 255 || digits == 0)
+                    return false;
+                ++parts;
+                num = -1, digits = 0;
+            } else if (v[i] >= L'0' && v[i] <= L'9' && digits < 3) {
+                num = (num < 0 ? 0 : num) * 10 + (v[i] - L'0');
+                ++digits;
+            } else {
+                return false;
+            }
+        }
+        return parts == 4;
+    }
+    void ds4_set_manual(const std::wstring &v) {
+        ds4::Settings c = ds4::settings();
+        if (v.empty()) {
+            c.manual_ip.clear();
+            if (c.mode == ds4::TargetMode::Manual)
+                c.mode = ds4::TargetMode::Auto;
+            ds4::set_settings(c);
+            show_toast(L"Manual bridge IP removed: Vitox finds the bridge by itself");
+            return;
+        }
+        if (!valid_ipv4(v)) {
+            show_toast(L"“" + v + L"” is not an IP address (for example 192.168.1.50)");
+            return;
+        }
+        c.manual_ip = narrow(v);
+        c.mode = ds4::TargetMode::Manual;
+        c.enabled = true;
+        ds4::set_settings(c);
+        show_toast(L"DS4 bridge: using " + v);
+    }
+    // the bridge choices, in ◀▶ order: Automatic, every discovered bridge, the manual IP (if one is set)
+    struct Ds4Choice {
+        ds4::TargetMode mode;
+        std::string ip;
+    };
+    std::vector<Ds4Choice> ds4_choices(const ds4::Settings &c, const ds4::TransportStatus &st) {
+        std::vector<Ds4Choice> v{ { ds4::TargetMode::Auto, {} } };
+        for (const ds4::BridgeInfo &b : st.bridges)
+            v.push_back({ ds4::TargetMode::Picked, b.ip });
+        if (c.mode == ds4::TargetMode::Picked && std::none_of(v.begin(), v.end(), [&](const Ds4Choice &x) { return x.ip == c.picked; }))
+            v.push_back({ ds4::TargetMode::Picked, c.picked }); // the saved pick, even while it is not answering
+        if (!c.manual_ip.empty())
+            v.push_back({ ds4::TargetMode::Manual, c.manual_ip });
+        return v;
+    }
+    void ds4_change(int dx) {
+        ds4::Settings c = ds4::settings();
+        if (ds4_row == 0) {
+            c.enabled = dx > 0;
+        } else if (ds4_row == 1) {
+            const auto v = ds4_choices(c, ds4::status());
+            int cur = 0;
+            for (int i = 0; i < static_cast<int>(v.size()); ++i)
+                if (v[i].mode == c.mode && (c.mode == ds4::TargetMode::Auto || v[i].ip == (c.mode == ds4::TargetMode::Manual ? c.manual_ip : c.picked)))
+                    cur = i;
+            const int n = std::clamp(cur + dx, 0, static_cast<int>(v.size()) - 1);
+            if (n == cur)
+                return;
+            c.mode = v[n].mode;
+            if (c.mode == ds4::TargetMode::Picked)
+                c.picked = v[n].ip;
+        } else if (ds4_row == 2) {
+            c.rear = static_cast<ds4::RearHold>(std::clamp(static_cast<int>(c.rear) + dx, 0, 3));
+        } else if (ds4_row == 3) {
+            c.touch_indicator = dx > 0;
+        } else {
+            c.debug_overlay = dx > 0;
+        }
+        lsnd::play(lsnd::Move);
+        ds4::set_settings(c);
+    }
+    void ds4_press_a() {
+        ds4::Settings c = ds4::settings();
+        if (ds4_row == 0) {
+            c.enabled = !c.enabled;
+            ds4::set_settings(c);
+        } else if (ds4_row == 1) {
+            if (c.mode == ds4::TargetMode::Manual || c.manual_ip.empty())
+                start_edit(EditTarget::Ds4Ip, widen(c.manual_ip));
+            else {
+                ds4::rediscover();
+                show_toast(L"Searching for bridges");
+            }
+        } else if (ds4_row == 2) {
+            c.rear = static_cast<ds4::RearHold>((static_cast<int>(c.rear) + 1) % 4);
+            ds4::set_settings(c);
+        } else if (ds4_row == 3) {
+            c.touch_indicator = !c.touch_indicator;
+            ds4::set_settings(c);
+        } else {
+            c.debug_overlay = !c.debug_overlay;
+            ds4::set_settings(c);
+        }
+    }
+    std::wstring ds4_bridge_label(const ds4::Settings &c, const ds4::TransportStatus &st) {
+        const auto name_of = [&](const std::string &ip) -> std::wstring {
+            for (const ds4::BridgeInfo &b : st.bridges)
+                if (b.ip == ip)
+                    return widen(b.name) + L" (" + widen(ip) + L")";
+            return widen(ip);
+        };
+        switch (c.mode) {
+        case ds4::TargetMode::Picked: return name_of(c.picked);
+        case ds4::TargetMode::Manual: return L"Manual: " + widen(c.manual_ip);
+        default: return st.target.empty() ? std::wstring(L"Automatic") : L"Automatic → " + name_of(st.target);
+        }
+    }
+    static std::wstring ds4_buttons_text(uint32_t b) {
+        static const wchar_t *const names[18] = { L"Cross", L"Circle", L"Square", L"Triangle", L"L1", L"R1", L"L2", L"R2", L"Share", L"Options", L"L3", L"R3",
+            L"PS", L"Touchpad", L"Up", L"Down", L"Left", L"Right" };
+        std::wstring s;
+        for (int i = 0; i < 18; ++i)
+            if (b & (1u << i)) {
+                if (!s.empty())
+                    s += L" ";
+                s += names[i];
+            }
+        return s.empty() ? L"–" : s;
+    }
+    // the live panel: link, rate, latency, battery and the controller itself (also used by the menu preview, smaller)
+    void draw_ds4_live(float x0, float y0, float x1, float y1, float a) {
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        fill_round(x0, y0, x1, y1, 26, rgba(0x1A0C33, 0.70f * a));
+        stroke_round(x0, y0, x1, y1, 26, rgba(0xB48CFF, 0.22f * a), 1.2f);
+        const float px = x0 + 32, w = x1 - x0 - 64;
+        text(L"LIVE", px, y0 + 24, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
+        const bool streaming = st.state == ds4::LinkState::Streaming;
+        const uint32_t dot = streaming ? 0x5BE07A : st.state == ds4::LinkState::Off ? 0x8F7DB8 : st.state == ds4::LinkState::Error ? 0xFF6B7D : 0xF2C46B;
+        brush->SetColor(rgba(dot, a));
+        dc->FillEllipse(D2D1::Ellipse({ (px + 8) * k, (y0 + 72) * k }, 7 * k, 7 * k), brush.get());
+        text(c.enabled ? ds4::state_text(st) : std::wstring(L"Off · turn it on to look for bridges"), px + 26, y0 + 56, 23, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            rgba(0xFFFFFF, a), w - 26);
+        ds4::Sample s{};
+        bool fresh = false;
+        const bool have = ds4::latest(s, fresh);
+        wchar_t buf[200];
+        float y = y0 + 104;
+        const auto line = [&](const wchar_t *label, const std::wstring &v) {
+            text(label, px, y, 19, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xB9A6E0, a), 200);
+            text(v, px + 170, y, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xF2EBFF, a), w - 170);
+            y += 32;
+        };
+        swprintf_s(buf, L"%s%s%s", st.target_name.empty() ? L"" : widen(st.target_name).c_str(), st.target_name.empty() ? L"" : L"  ·  ",
+            st.target.empty() ? L"–" : widen(st.target).c_str());
+        line(L"Bridge", buf);
+        line(L"Source", have ? widen(ds4proto_source(s.source)) : std::wstring(L"–"));
+        if (st.latency_ms >= 0)
+            swprintf_s(buf, L"%.0f packets/s  ·  latency %.1f ms  ·  ping %.1f ms", st.rate_hz, st.latency_ms, st.rtt_ms);
+        else
+            swprintf_s(buf, L"%.0f packets/s  ·  latency –", st.rate_hz);
+        line(L"Link", buf);
+        swprintf_s(buf, L"%llu received  ·  %llu lost  ·  %llu invalid", static_cast<unsigned long long>(st.packets), static_cast<unsigned long long>(st.lost),
+            static_cast<unsigned long long>(st.dropped));
+        line(L"Packets", buf);
+        if (have && s.battery != 255)
+            swprintf_s(buf, L"%u%%%s", s.battery, s.power == 2 ? L"  ·  charging" : s.power == 3 ? L"  ·  full, on cable" : L"");
+        else
+            wcscpy_s(buf, L"–");
+        line(L"Battery", buf);
+        line(L"Buttons", have && fresh ? ds4_buttons_text(s.buttons) : std::wstring(L"–"));
+        if (have && fresh)
+            swprintf_s(buf, L"gyro %+6.1f %+6.1f %+6.1f °/s", s.gyro[0], s.gyro[1], s.gyro[2]);
+        else
+            wcscpy_s(buf, L"–");
+        line(L"Motion", buf);
+        if (have && fresh)
+            swprintf_s(buf, L"accel %+5.2f %+5.2f %+5.2f g", s.accel[0], s.accel[1], s.accel[2]);
+        else
+            buf[0] = 0;
+        line(L"", buf);
+        // sticks, triggers and the touchpad, drawn
+        const float gy = y + 14;
+        const auto stick = [&](float cx, float cy, float sx, float sy) {
+            brush->SetColor(rgba(0xC9A2FF, 0.55f * a));
+            dc->DrawEllipse(D2D1::Ellipse({ cx * k, cy * k }, 44 * k, 44 * k), brush.get(), 2 * k);
+            brush->SetColor(rgba(0xFFFFFF, a));
+            dc->FillEllipse(D2D1::Ellipse({ (cx + sx * 40) * k, (cy + sy * 40) * k }, 8 * k, 8 * k), brush.get());
+        };
+        const bool live = have && fresh;
+        stick(px + 50, gy + 50, live ? s.lx : 0, live ? s.ly : 0);
+        stick(px + 160, gy + 50, live ? s.rx : 0, live ? s.ry : 0);
+        for (int i = 0; i < 2; ++i) {
+            const float bx = px + 230 + i * 30, v = live ? (i ? s.r2 : s.l2) : 0;
+            fill_round(bx, gy + 6, bx + 16, gy + 94, 8, rgba(0x2A1A4A, a));
+            if (v > 0.01f)
+                fill_round(bx, gy + 94 - 88 * v, bx + 16, gy + 94, 8, rgba(0xC9A2FF, a));
+        }
+        const float tx0 = px + 310, ty0 = gy + 4, tw = std::max(120.0f, x1 - 32 - tx0), th = tw * 943.0f / 1920.0f;
+        const bool rear = live && (s.buttons & ds4_rear_bit(c.rear));
+        fill_round(tx0, ty0, tx0 + tw, ty0 + th, 12, rgba(rear ? 0x3A1B70 : 0x2A1A4A, a));
+        stroke_round(tx0, ty0, tx0 + tw, ty0 + th, 12, rgba(0xC9A2FF, 0.5f * a), 1.5f);
+        text(rear ? L"REAR" : L"FRONT", tx0 + 12, ty0 + 8, 13, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 200, 2);
+        if (live)
+            for (const auto &t : s.touch)
+                if (t.active) {
+                    brush->SetColor(rgba(0xFFFFFF, a));
+                    dc->FillEllipse(D2D1::Ellipse({ (tx0 + t.x / 1919.0f * tw) * k, (ty0 + t.y / 942.0f * th) * k }, 9 * k, 9 * k), brush.get());
+                }
+    }
+    static const char *ds4proto_source(uint8_t s) {
+        switch (s) {
+        case 1: return "Raspberry Pi 3B";
+        case 2: return "Raspberry Pi Pico W";
+        case 4: return "PC test bridge (ds4bridge.py)";
+        default: return "other";
+        }
+    }
+    static uint32_t ds4_rear_bit(ds4::RearHold r) {
+        switch (r) {
+        case ds4::RearHold::Touchpad: return 1u << 13;
+        case ds4::RearHold::Share: return 1u << 8;
+        case ds4::RearHold::PS: return 1u << 12;
+        default: return 0;
+        }
+    }
+    void draw_ds4_page(float a) {
+        section_title(L"SETTINGS  ›  DS4 BRIDGE", L"DualShock 4 Bridge", a);
+        text(L"A wireless DualShock 4 through a Raspberry Pi or Pico W bridge on your network. Your Xbox controller keeps working.", kLeft, 266, 20,
+            DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1600);
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        // keep the bridge list fresh while this page is open (0.3.1.2: every 3 s while searching, every 15 s once a
+        // bridge is streaming - the list rarely changes then)
+        ds4_discover_t += dt_;
+        if (c.enabled && ds4_discover_t > (st.state == ds4::LinkState::Streaming ? 15.0f : 3.0f)) {
+            ds4_discover_t = 0;
+            ds4::rediscover();
+        }
+        const float x0 = kLeft, x1 = 1060, h = 112, gap = 16;
+        const auto toggle_row = [&](int row, float y, const wchar_t *label, const std::wstring &desc, bool on) {
+            row_frame(x0, y, x1, y + h, zone == Zone::Content && ds4_row == row, a, 26);
+            text(label, x0 + 36, y + 20, 27, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 640);
+            text(desc, x0 + 36, y + 64, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 640);
+            const float sw = 96, sh = 48, sx = x1 - 36 - sw - 70, sy = y + h / 2 - sh / 2;
+            draw_switch(sx, sy, on, a, sw, sh);
+            text(on ? L"ON" : L"OFF", sx + sw + 18, sy + 8, 24, DWRITE_FONT_WEIGHT_BOLD, rgba(on ? 0xFFFFFF : 0x8F7DB8, a));
+        };
+        const auto value_row = [&](int row, float y, const wchar_t *label, const std::wstring &desc, const std::wstring &value) {
+            row_frame(x0, y, x1, y + h, zone == Zone::Content && ds4_row == row, a, 26);
+            text(label, x0 + 36, y + 20, 27, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 300);
+            text(desc, x0 + 36, y + 64, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 860);
+            const float vw = std::min(560.0f, measure(value, 22, DWRITE_FONT_WEIGHT_BOLD) + 40), vx = x1 - 36 - vw, vy = y + 16;
+            fill_round(vx, vy, vx + vw, vy + 44, 22, rgba(0x8A4DFF, 0.30f * a));
+            text(value, vx + 20, vy + 9, 22, DWRITE_FONT_WEIGHT_BOLD, rgba(0xFFFFFF, a), vw - 40);
+        };
+        float y = 318;
+        toggle_row(0, y, L"Use a DS4 Bridge", L"Listens for a bridge on the network (UDP 47410 / 47411)", c.enabled);
+        y += h + gap;
+        wchar_t found[96];
+        swprintf_s(found, host_pad_ds4_glyphs() ? L"%u bridge%s found  ·  ◀▶ choose  ·  □ type an IP address" : L"%u bridge%s found  ·  ◀▶ choose  ·  X type an IP address", static_cast<unsigned>(st.bridges.size()),
+            st.bridges.size() == 1 ? L"" : L"s");
+        value_row(1, y, L"Bridge", c.enabled ? std::wstring(found) : std::wstring(L"Turn the bridge on first"), ds4_bridge_label(c, st));
+        y += h + gap;
+        value_row(2, y, L"Rear Touch", L"The touchpad is the front screen; hold this to touch the rear panel instead", ds4::rear_hold_name(c.rear));
+        y += h + gap;
+        toggle_row(3, y, L"Touch Indicator", L"Shows where your finger is on the touchpad while you touch it", c.touch_indicator);
+        y += h + gap;
+        toggle_row(4, y, L"Debug Overlay", L"Live DS4 data, source, packet rate and latency over the running game", c.debug_overlay);
+        draw_ds4_live(1100, 318, 1770, 900, a);
+    }
+    std::wstring ds4_menu_value() {
+        if (!ds4::settings().enabled)
+            return L"OFF";
+        switch (ds4::status().state) {
+        case ds4::LinkState::Streaming: return L"Connected";
+        case ds4::LinkState::NoController: return L"No controller";
+        case ds4::LinkState::Error: return L"Error";
+        default: return L"Searching";
+        }
+    }
+    void draw_ds4_preview(float x0, float y0, float a) {
+        const ds4::Settings c = ds4::settings();
+        const ds4::TransportStatus st = ds4::status();
+        fill_round(x0, y0, x0 + 480, y0 + 150, 24, rgba(0x1A0C33, 0.70f * a));
+        stroke_round(x0, y0, x0 + 480, y0 + 150, 24, rgba(0xB48CFF, 0.22f * a), 1.2f);
+        text(L"DualShock 4 Bridge", x0 + 28, y0 + 22, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 300);
+        draw_switch(x0 + 480 - 28 - 88, y0 + 22, c.enabled, a, 88, 44);
+        text(c.enabled ? ds4::state_text(st) : std::wstring(L"Off"), x0 + 28, y0 + 80, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 424, 0, true);
+    }
+
+#endif // VITOX_DS4
     // ---- SteamGridDB ----
     sgdb::Client &client() {
         if (!sgdb_client)
@@ -2167,7 +2563,10 @@ struct LauncherUi::Impl {
         stroke_round(bx, by, bx + bw, by + bh, 35, rgba(0xE6D5FF, 0.55f * da), 1.5f);
         brush->SetColor(rgba(0xFFFFFF, da));
         dc->FillEllipse(D2D1::Ellipse({ (bx + 44) * k, (by + bh / 2) * k }, 19 * k, 19 * k), brush.get());
-        text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
+        if (host_pad_ds4_glyphs()) // 0.4.0.2: Cross on the DS4
+            face_symbol(bx + 44, by + bh / 2, 8.0f, 0, rgba(0x6B2FE6, da), 3.2f);
+        else
+            text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
         text(L"Start", bx + 80, by + 15, 31, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, da));
         text(widen(s.info.app_root) + L"  /  " + widen(s.info.folder), bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 900);
     }
@@ -2192,7 +2591,10 @@ struct LauncherUi::Impl {
         stroke_round(bx, by, bx + bw, by + bh, 35, rgba(0xE6D5FF, 0.55f * da), 1.5f);
         brush->SetColor(rgba(0xFFFFFF, da));
         dc->FillEllipse(D2D1::Ellipse({ (bx + 44) * k, (by + bh / 2) * k }, 19 * k, 19 * k), brush.get());
-        text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
+        if (host_pad_ds4_glyphs()) // 0.4.0.2: Cross on the DS4
+            face_symbol(bx + 44, by + bh / 2, 8.0f, 0, rgba(0x6B2FE6, da), 3.2f);
+        else
+            text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
         text(L"Install", bx + 80, by + 15, 31, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, da));
         text(L"Choose a .zip or .vpk archive on a USB drive connected to this console", bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 1300);
     }
@@ -2311,6 +2713,14 @@ struct LauncherUi::Impl {
             for (lib_force = 0; lib_force < 2; ++lib_force)
                 draw_library_page(1.0f);
             lib_force = -1;
+#if VITOX_DS4
+            {
+                const int save_row = ds4_row;
+                for (ds4_row = 0; ds4_row < 5; ++ds4_row)
+                    draw_ds4_page(1.0f);
+                ds4_row = save_row;
+            }
+#endif
             break;
         case 4: {
             // 0.0.29.0: the installer modal in each phase (static labels, chips, status texts) + its footers
@@ -2536,6 +2946,9 @@ struct LauncherUi::Impl {
         const bool sa = graphics_async_pipelines(), sp = graphics_pipeline_prewarm();
         const Row rows[kMenuRows] = {
             { L"Input", L"Button mapping, stick dead zones and a live controller test", idef ? L"Default" : L"Custom", L"✥" },
+#if VITOX_DS4
+            { L"DS4 Bridge", L"A wireless DualShock 4 through a network bridge", ds4_menu_value(), L"◎" },
+#endif
             { L"Graphics", L"Image quality: internal resolution upscaling", gv, L"▩" },
             { L"Shader Compilation", L"Background compiling and pre-warm at launch",
                 sa && sp ? L"Async · Pre-warm" : sa ? L"Async" : sp ? L"Pre-warm" : L"OFF", L"◈" },
@@ -2545,7 +2958,7 @@ struct LauncherUi::Impl {
             { L"Artwork", L"Custom card and background art from SteamGridDB", sgdb_key.empty() ? L"No API key" : L"SteamGridDB", L"▣" },
             { L"About", L"The installed Vitox package (Package.Current)", version, L"i" },
         };
-        const float x0 = kLeft, x1 = kLeft + 1000, h = 80; // 0.3.1.0: eight rows (80 for seven, 92 for six, 104 for five)
+        const float x0 = kLeft, x1 = kLeft + 1000, h = VITOX_DS4 ? 70 : 80; // 0.3.1.0: eight rows (80 for seven, 92 for six, 104 for five)
         float y = 284;
         for (int i = 0; i < kMenuRows; ++i) {
             const bool focus = zone == Zone::Content && i == menu_sel;
@@ -2575,6 +2988,10 @@ struct LauncherUi::Impl {
             draw_stats_preview(1330, 380, StatsMode::Full, a, true);
         } else if (menu_sel == kMenuLibrary) {
             draw_library_preview(1290, 400, a);
+#if VITOX_DS4
+        } else if (menu_sel == kMenuDs4) {
+            draw_ds4_preview(1290, 400, a);
+#endif
         } else if (menu_sel == kMenuArtwork) {
             const int n = std::min<int>(3, static_cast<int>(apps.size()));
             for (int i = n - 1; i >= 0; --i) {
@@ -3645,7 +4062,7 @@ struct LauncherUi::Impl {
                 const std::wstring t = d ? L"Restore defaults (already default)" : L"Restore defaults";
                 text(t, lx0 + 26, cyr - 16, 23, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(d ? 0x8F7DB8 : 0xFFFFFF, a), 600);
                 if (focus && !d)
-                    glyph_badge(lx1 - 40, cyr, 17, L"A", 0x3E9A4F, a);
+                    hint_badge(lx1 - 40, cyr, 17, L"A", 0x3E9A4F, a);
             }
         }
         dc->PopAxisAlignedClip();
@@ -3801,14 +4218,14 @@ struct LauncherUi::Impl {
         {
             const float tw0 = measure(L"Card art", 21, DWRITE_FONT_WEIGHT_SEMI_BOLD), tw1 = measure(L"Background", 21, DWRITE_FONT_WEIGHT_SEMI_BOLD);
             const float bx = kLeft + 58, by = 384, w0 = tw0 + 48, w1 = tw1 + 48;
-            glyph_badge(kLeft + 22, by + 23, 19, L"LB", 0x4B2E8F, a, 14);
+            hint_badge(kLeft + 22, by + 23, 19, L"LB", 0x4B2E8F, a, 14);
             fill_round(bx, by, bx + w0 + w1 + 12, by + 46, 23, rgba(0x1B0E33, 0.7f * a));
             const bool card = br.kind == sgdb::Kind::Card;
             const float hx = card ? bx + 6 : bx + 6 + w0;
             fill_gradient_round(hx, by + 5, hx + (card ? w0 : w1), by + 41, 18, rgba(0x9D5CFF, a), rgba(0x6A35E8, a), false);
             text(L"Card art", bx + 6 + 24, by + 10, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(card ? 0xFFFFFF : 0xBBA8E6, a));
             text(L"Background", bx + 6 + w0 + 24, by + 10, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(!card ? 0xFFFFFF : 0xBBA8E6, a));
-            glyph_badge(bx + w0 + w1 + 12 + 34, by + 23, 19, L"RB", 0x4B2E8F, a, 14);
+            hint_badge(bx + w0 + w1 + 12 + 34, by + 23, 19, L"RB", 0x4B2E8F, a, 14);
             // details of the selected image
             if (!br.zone_games && br.sel >= 0 && br.sel < static_cast<int>(br.images.size())) {
                 const sgdb::Image &im = br.images[br.sel];
@@ -3928,6 +4345,9 @@ struct LauncherUi::Impl {
         case Page::Stats: draw_stats_page(a); break;
         case Page::Shaders: draw_shaders_page(a); break;
         case Page::Library: draw_library_page(a); break;
+#if VITOX_DS4
+        case Page::Ds4: draw_ds4_page(a); break;
+#endif
         }
     }
 
@@ -4040,6 +4460,18 @@ struct LauncherUi::Impl {
             }
             x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
             right = lib_row == 2 ? L"Saved at once" : lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
+#if VITOX_DS4
+        } else if (page == Page::Ds4) {
+            x += button_hint(x, y, L"\u25B2\u25BC", L"Select", 0x4B2E8F, a);
+            x += button_hint(x, y, L"\u25C0\u25B6", L"Change", 0x4B2E8F, a);
+            const ds4::Settings dc4 = ds4::settings();
+            x += button_hint(x, y, L"A",
+                ds4_row == 1 ? (dc4.mode == ds4::TargetMode::Manual || dc4.manual_ip.empty() ? L"Type IP" : L"Search again") : ds4_row == 2 ? L"Next" : L"Toggle", 0x3E9A4F, a);
+            if (ds4_row == 1)
+                x += button_hint(x, y, L"X", L"Type IP", 0x2F6FD0, a);
+            x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
+            right = L"Saved at once";
+#endif
         } else if (page == Page::Graphics) {
             x += button_hint(x, y, L"\u25C0\u25B6", L"Adjust", 0x4B2E8F, a);
             x += button_hint(x, y, L"A", L"Confirm", 0x3E9A4F, a);

@@ -77,6 +77,8 @@ void text(ID2D1RenderTarget *rt, IDWriteFactory *dw, const std::wstring &s, cons
     rt->DrawTextLayout({ r.left, r.top }, layout.get(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+bool g_ds4_hints = false; // 0.4.0.3: the panel variant being drawn uses DS4 symbols (A = Cross, B = Circle)
+
 // a round button glyph with a letter (controller hint)
 void hint(ID2D1RenderTarget *rt, IDWriteFactory *dw, float x, float y, float k, const wchar_t *glyph, const std::wstring &label, uint32_t ring) {
     com_ptr<ID2D1SolidColorBrush> b, w, lav;
@@ -84,15 +86,35 @@ void hint(ID2D1RenderTarget *rt, IDWriteFactory *dw, float x, float y, float k, 
     rt->CreateSolidColorBrush(rgba(0xFFFFFF), w.put());
     rt->CreateSolidColorBrush(rgba(0xCDB8F5), lav.put());
     const float r = 17 * k;
+    const bool cross = g_ds4_hints && !wcscmp(glyph, L"A"), circle = g_ds4_hints && !wcscmp(glyph, L"B");
+    if (cross || circle) {
+        // the launcher's DS4 style: dark disc, faint rim, outlined PlayStation symbol
+        com_ptr<ID2D1SolidColorBrush> disc, rim, sym;
+        rt->CreateSolidColorBrush(rgba(0x17112A, 0.95f), disc.put());
+        rt->CreateSolidColorBrush(rgba(0xFFFFFF, 0.22f), rim.put());
+        rt->CreateSolidColorBrush(rgba(cross ? 0x7CB2F0 : 0xFF6B7D), sym.put());
+        const D2D1_POINT_2F c{ x + r, y + r };
+        rt->FillEllipse(D2D1::Ellipse(c, r, r), disc.get());
+        rt->DrawEllipse(D2D1::Ellipse(c, r, r), rim.get(), 1.2f * k);
+        const float s = r * 0.42f, sw = std::max(2.0f * k, r * 0.15f);
+        if (cross) {
+            rt->DrawLine({ c.x - s, c.y - s }, { c.x + s, c.y + s }, sym.get(), sw);
+            rt->DrawLine({ c.x - s, c.y + s }, { c.x + s, c.y - s }, sym.get(), sw);
+        } else {
+            rt->DrawEllipse(D2D1::Ellipse(c, s * 1.08f, s * 1.08f), sym.get(), sw);
+        }
+    } else {
     rt->FillEllipse(D2D1::Ellipse({ x + r, y + r }, r, r), b.get());
     text(rt, dw, glyph, L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, (wcslen(glyph) > 1 ? 13 : 18) * k, D2D1::RectF(x, y + r - 13 * k, x + 2 * r, y + r + 13 * k), w.get(), 0,
         DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
     text(rt, dw, label, L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 21 * k, D2D1::RectF(x + 2 * r + 10 * k, y + r - 15 * k, x + 2 * r + 200 * k, y + r + 15 * k), lav.get());
 }
 
 } // namespace
 
-bool overlay_render_panel(uint32_t w, uint32_t h, float k, std::vector<uint8_t> &bgra, OverlayItemRect items[2]) {
+bool overlay_render_panel(uint32_t w, uint32_t h, float k, std::vector<uint8_t> &bgra, OverlayItemRect items[2], bool ds4_hints) {
+    g_ds4_hints = ds4_hints; // 0.4.0.3
     const OverlayInfo info = overlay_info();
     com_ptr<IWICImagingFactory> wic;
     com_ptr<ID2D1Factory> d2d;

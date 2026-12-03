@@ -6,10 +6,10 @@
 [Vita3K](https://github.com/Vita3K/Vita3K) emulator core as a UWP app with a console-friendly library
 launcher, so commercial Vita games and homebrew can be installed from a USB drive and played on an Xbox.
 
-> **Alpha (version 0.4).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
+> **Alpha (version 0.5).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
 > expect bugs and games that do not start. If you find a bug, please report it in
 > [Issues](https://github.com/nirally/Vitox/issues) (game name, title ID and what happened) so it can be fixed.
-> Download the latest build (`vitox-0.4.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
+> Download the latest build (`vitox-0.5.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
 
 ---
 
@@ -21,7 +21,8 @@ launcher, so commercial Vita games and homebrew can be installed from a USB driv
 
 The library shows every installed game with its artwork. Press **A** to start a game, **Menu** for per-game
 options, **RB** for Settings, and the **+** tile to install games from a USB drive. In game, press **R3** for
-the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touch screen.
+the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touch screen. With a
+[wireless DualShock 4](#wireless-dualshock-4-optional) the button hints switch to ✕ ○ □ △ and L1 / R1.
 
 ## Highlights
 
@@ -46,6 +47,9 @@ the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touc
 - **Saves, trophies, DLC**: save data and trophies are stored as on Vita3K; trophy unlocks show a banner
   (top-left, so it never covers the statistics overlay); DLC is found in `ux0:addcont/<TITLE_ID>`. DLC and the trophy banner are verified on console.
 - **Audio** through an XAudio2 backend, **controllers** through Windows.Gaming.Input.
+- **Wireless DualShock 4 (optional)**: a Raspberry Pi Pico W bridges a DS4 to the Xbox over your Wi-Fi, with the
+  touchpad (front and rear touch, with an on-screen touch indicator), motion controls, lightbar and battery. See
+  [Wireless DualShock 4](#wireless-dualshock-4-optional).
 - **Touch screen**: press **L3** in game to show a cursor that simulates touch. Move it with the left stick and press **A**
   to tap; press **L3** again to hide it.
 
@@ -78,9 +82,9 @@ it to the table.
 
 These steps assume your Xbox Series X|S is already in **Developer Mode**.
 
-1. Download `vitox-0.4.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
+1. Download `vitox-0.5.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
    contains `Vitox_<version>_x64.msix` (the app), its certificate (`.cer`) and `Microsoft.VCLibs.x64.14.00.appx`
-   (a required dependency).
+   (a required dependency), plus a `ds4-bridge` folder for the optional [wireless DualShock 4](#wireless-dualshock-4-optional).
 2. On the Xbox, open **Dev Home** and note the **Remote Access** address (enable *Remote Access* in Dev Home
    settings if needed, and set a username and password).
 3. On the PC, open that address in a browser (for example `https://192.168.1.50:11443`) to open the
@@ -107,6 +111,77 @@ drive (any name, any folder), connect it to the console and press **A** on the s
 
 Two of these files have the same name, so rename one (for example `PREINST.PUP`); Vitox recognises each file by its
 contents. See also the [Vita3K Quickstart guide](https://vita3k.org/quickstart#firmware).
+
+## Wireless DualShock 4 (optional)
+
+The Xbox cannot pair a DualShock 4 by itself, so Vitox uses a small **bridge**: a Raspberry Pi Pico W connects to
+the DS4 over Bluetooth and sends it to the Xbox over your Wi-Fi. You get the touchpad (front touch, and rear touch
+while you hold a button), motion controls (for example Gravity Rush's gravity shifting), the lightbar and the
+battery level. Your Xbox controller keeps working next to it. Skip this section if you play with an Xbox
+controller only.
+
+### What you need
+
+- A **Raspberry Pi Pico W** (or **Pico WH**, the same board with pins). It must be the **W** model, which has the
+  radio; the plain Pico will not work.
+- A **micro-USB cable that carries data** (some cables only charge) and a Windows PC for the one-time setup.
+- A **2.4 GHz Wi-Fi network** (WPA2 or open) that the Xbox is on too. The Pico W cannot join 5 GHz networks, and
+  "guest" or "client isolation" networks block the bridge.
+- A **DualShock 4** (PS4 controller).
+
+### 1. Set up the Pico (once, on a PC)
+
+1. In the extracted release, open the `ds4-bridge` folder and double-click **`flash-picow.bat`**.
+2. When it asks: hold the small white **BOOTSEL** button on the Pico, plug the Pico into the PC, and let go once a
+   drive called **RPI-RP2** appears. The script copies the firmware by itself.
+3. When it asks, type your **Wi-Fi name** and **password**. They are sent to the Pico over the USB cable and stored
+   on it (nowhere else). The script ends with "Connected to '…'. The bridge is at 192.168.x.x".
+4. Unplug the Pico and power it from any USB port or phone charger. A **USB port on the Xbox** works well.
+
+The Pico's green LED shows its state: **double blink** = Wi-Fi not set up, **fast blink** = joining Wi-Fi,
+**slow blink** = ready, no controller, **steady** = controller connected.
+
+### 2. Pair the DualShock 4 (once)
+
+1. Turn off any other device the DS4 was paired with (a PS4, or another bridge), so it cannot grab the controller.
+2. On the DS4, hold **SHARE** and **PS** together for about 5 seconds, until the lightbar flashes in quick double
+   blinks.
+3. After a few seconds the lightbar turns **dim blue** and the Pico's LED stays on: paired.
+
+From now on, just press **PS** to turn the DS4 on and it reconnects to the bridge.
+
+### 3. Turn it on in Vitox (once)
+
+1. In Vitox press **RB** for **Settings** and open **DS4 Bridge**.
+2. Set **Use a DS4 Bridge** to **ON**. The bridge `vitox-ds4-picow` is found automatically and shows
+   **Connected**; the lightbar turns **green** while Vitox uses the controller.
+
+### Playing
+
+- **Buttons and sticks** work like on a Vita (✕ ○ □ △, L / R, Start = OPTIONS, Select = SHARE).
+- **Touchpad = the front touch screen**: the whole touchpad maps to the whole screen. While a finger is on the
+  touchpad, a **touch indicator** shows where you touch (Settings > DS4 Bridge > Touch Indicator).
+- **Rear touch panel**: hold the **touchpad click** (default) and touch the touchpad. You can choose another hold
+  button (SHARE, PS) or turn rear touch off in Settings > DS4 Bridge > Rear Touch.
+- **Motion** (gyroscope and accelerometer) works in games that use the Vita's motion sensors.
+- **R3** opens the Vitox quick menu, just like on the Xbox controller.
+- **Lightbar**: dim blue = connected but Vitox is not listening, green = playing, orange = battery 10–20 %,
+  red blinking = battery below 10 %. You can charge the DS4 over USB while you play.
+
+### If something does not work
+
+| Problem | What to do |
+|---|---|
+| Pico LED keeps blinking fast | Wrong Wi-Fi password, or a 5 GHz network. Run `flash-picow.bat -WifiOnly` to enter it again. |
+| Vitox shows "Searching" | Pico and Xbox must be on the same network. Router "client isolation" or a guest network blocks it. You can also type the Pico's IP address in Settings > DS4 Bridge > Bridge (press □ / X). |
+| The lightbar stays off or blinks white | The DS4 is not paired with this Pico: hold SHARE + PS again. |
+| Wrong network or a new router | `flash-picow.bat -WifiOnly` changes only the Wi-Fi; the DS4 pairing is kept. |
+| Firmware update | `flash-picow.bat -NoWifi` updates the firmware and keeps the Wi-Fi and pairing. |
+
+A Raspberry Pi (for example a Pi 3B) can be the bridge instead of a Pico W: see
+[docs/ds4-bridge-pi-setup.md](docs/ds4-bridge-pi-setup.md). The details of the Pico firmware are in
+[docs/ds4-bridge-picow-setup.md](docs/ds4-bridge-picow-setup.md), and the network protocol is in
+[docs/ds4-bridge-protocol.md](docs/ds4-bridge-protocol.md).
 
 ## Screenshots
 

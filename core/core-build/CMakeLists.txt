@@ -4317,12 +4317,42 @@ set(VITOX_M6B_RENDERER_SOURCES
     vulkan/sync_state.cpp # vulkan/texture.cpp: patched copy m9a6_vk_texture.cpp (0.0.24.51 diagnostic)
     texture/format.cpp # texture/cache.cpp: patched m9a6_texture_cache.cpp
     texture/palette.cpp texture/pvrt-dec.cpp texture/replacement.cpp
-    shaders.cpp) # batch.cpp: patched vx_batch.cpp (0.2.0.56 macrotile replay)
+    ) # batch.cpp: patched vx_batch.cpp (0.2.0.56 macrotile replay); shaders.cpp: patched vx_shaders.cpp (0.4.0.3)
 list(TRANSFORM VITOX_M6B_RENDERER_SOURCES PREPEND "${VITA3K}/vita3k/renderer/src/" OUTPUT_VARIABLE _m6b_rend_abs)
 # Vitox 0.2.0.56 macrotile replay (see m7b6_context.cpp): after SetContext on a MACROTILE_SYNC render target, the scene's
 # commands (only draws and state changes, up to the scene end) are executed once per macrotile. Scene commands own no
 # memory, so executing one again is safe; the last pass runs through the normal loop, which also frees the commands.
 # texdiag 31 = off (upstream order).
+# 0.4.0.3: PIPELINE PRE-WARM FIX. Upstream get_shaders_cache_hashs() clears shaders_cache_hashs, calls read_pipeline_cache()
+# and only then reads the list. Our pre-warm runs at the end of read_pipeline_cache(), and precompile_shader() loads only
+# shaders the list names (manifest_lists), so since the 0.3.3.0 upstream sync every recipe was "without cached shaders" and
+# nothing was built ("Vitox pre-warm: nothing to build (89 recipes, 89 without cached shaders)"). Read the pipeline cache
+# after the list instead; nothing else in read_pipeline_cache() uses the list.
+vitox_substitute(vita3k/renderer/src/shaders.cpp vx_shaders.cpp
+[=[    if (renderer.current_backend == Backend::Vulkan) {
+        // Read the pipeline cache
+        dynamic_cast<vulkan::VKState &>(renderer).pipeline_cache.read_pipeline_cache();
+    }
+
+    // Read Hashs info value
+]=]
+[=[    // Read Hashs info value (Vitox 0.4.0.3: the pipeline cache is read after the list, see below)
+]=]
+[=[    shaders_hashs.close();
+
+    return !renderer.shaders_cache_hashs.empty();
+}
+]=]
+[=[    shaders_hashs.close();
+
+    if (renderer.current_backend == Backend::Vulkan) {
+        // Read the pipeline cache (Vitox 0.4.0.3: after the hash list, so the pipeline pre-warm finds the cached shaders)
+        dynamic_cast<vulkan::VKState &>(renderer).pipeline_cache.read_pipeline_cache();
+    }
+
+    return !renderer.shaders_cache_hashs.empty();
+}
+]=])
 vitox_substitute(vita3k/renderer/src/batch.cpp vx_batch.cpp
 [=[static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
 ]=]
@@ -4411,6 +4441,7 @@ static size_t process_batches_until_display(]=]
 
 static size_t process_batches_until_display(]=])
 add_library(vitox_m6b_renderer STATIC EXCLUDE_FROM_ALL ${_m6b_rend_abs} "${CMAKE_BINARY_DIR}/vitox-patched/vx_batch.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_shaders.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_creation.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_renderer.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_scene.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_state_set.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_sync.cpp"

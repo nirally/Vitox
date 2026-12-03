@@ -162,6 +162,14 @@ float ease_out(float t) {
     return 1 - (1 - t) * (1 - t) * (1 - t);
 }
 
+// 0.4.0.2: which controller the button hints should look like: the one used last (-1 = none used yet). Updated by the
+// launcher's host_pad_poll and, in game, by overlay_advance (0.4.0.3: the R3 menu).
+std::atomic<int> g_ui_last_ds4{ -1 };
+
+bool pad_active(const VitoxPadReading &r) {
+    return r.buttons != 0 || r.lx * r.lx + r.ly * r.ly > 0.25f || r.rx * r.rx + r.ry * r.ry > 0.25f || r.lt > 0.5f || r.rt > 0.5f;
+}
+
 // caller holds g_m
 void overlay_advance() {
     Overlay &o = g_overlay;
@@ -172,12 +180,17 @@ void overlay_advance() {
     if (g_pads[0]) {
         refresh(0);
         cur = g_cache[0].buttons;
+        if (pad_active(g_cache[0]))
+            g_ui_last_ds4.store(0, std::memory_order_relaxed); // 0.4.0.3: the Xbox pad was used
     } else {
         cur = script_bits_locked();
     }
     // 0.3.1.0: the DS4 bridge drives the quick menu too (R3 opens it, the D-pad / Cross / Circle navigate)
-    if (VitoxPadReading d{}; vitox::ds4::pad(&d))
+    if (VitoxPadReading d{}; vitox::ds4::pad(&d)) {
         cur |= d.buttons;
+        if (pad_active(d))
+            g_ui_last_ds4.store(1, std::memory_order_relaxed); // 0.4.0.3: the DS4 was used
+    }
     const uint32_t edge = cur & ~o.prev;
     o.prev = cur;
     o.suppress &= cur; // a masked button is released: it reaches the game again
@@ -331,6 +344,35 @@ void touch_cursor(VitoxTouchCursor *out) {
     out->y = c.y;
     out->shown_s = c.active ? std::chrono::duration<float>(now - c.shown).count() : 0.0f;
     out->press_s = c.ever_pressed ? std::chrono::duration<float>(now - c.pressed).count() : -1.0f;
+
+    // 0.4.0.2: DS4 touch indicator. While a finger is on the DS4 touchpad (and the stick cursor is off), the same cursor
+    // is drawn, pressed, where that finger touches the Vita screen. The touch itself reaches the game through Vita3K's
+    // own touchpad handler (core Ds4Feed): the touchpad spans the whole screen (front, or rear while the hold is on).
+    static bool ds4_down = false;
+    static uint8_t ds4_id = 0;
+    static std::chrono::steady_clock::time_point ds4_since{};
+    VitoxPadTouch fingers[2];
+    const bool have = !c.active && vitox::ds4::touch_indicator() && !overlay_blocks_locked() && vitox::ds4::touches(fingers);
+    const VitoxPadTouch *t = nullptr;
+    if (have)
+        for (const VitoxPadTouch &p : fingers)
+            if (p.down && (!t || (ds4_down && p.id == ds4_id))) // keep following the first finger while it stays down
+                t = &p;
+    if (!t) {
+        ds4_down = false;
+        return;
+    }
+    if (!ds4_down || t->id != ds4_id)
+        ds4_since = now; // a new touch: replay the appear + press animation
+    ds4_down = true;
+    ds4_id = t->id;
+    const float since = std::chrono::duration<float>(now - ds4_since).count();
+    out->active = true;
+    out->pressed = true;
+    out->x = std::clamp(t->x, 0.0f, 1.0f);
+    out->y = std::clamp(t->y, 0.0f, 1.0f);
+    out->shown_s = since;
+    out->press_s = since;
 }
 
 // 0.3.1.0: the user's button map + stick dead zones (Settings > Input), the same for every pad the game reads
@@ -508,6 +550,11 @@ void ui_script_load(const std::wstring &path) {
     log_line(Log::Core, "vitox ui_script: one-shot, file %s", del ? "deleted" : "NOT deleted");
 }
 
+bool host_pad_ds4_glyphs() {
+    const int last = g_ui_last_ds4.load(std::memory_order_relaxed);
+    return last < 0 ? vitox::ds4::present() : last == 1;
+}
+
 bool host_pad_poll(VitoxPadReading *out) {
     *out = VitoxPadReading{};
     bool any = false;
@@ -528,10 +575,14 @@ bool host_pad_poll(VitoxPadReading *out) {
         }
     } catch (...) {
     }
+    if (pad_active(*out))
+        g_ui_last_ds4.store(0, std::memory_order_relaxed); // 0.4.0.2: the Xbox pad was used
     // 0.3.1.0: the DS4 bridge navigates the launcher too (buttons OR'ed, the stronger stick wins)
     bool ds4 = false;
     if (VitoxPadReading d{}; vitox::ds4::pad(&d)) {
         ds4 = true;
+        if (pad_active(d))
+            g_ui_last_ds4.store(1, std::memory_order_relaxed); // 0.4.0.2: the DS4 was used
         out->buttons |= d.buttons;
         if (d.lx * d.lx + d.ly * d.ly > out->lx * out->lx + out->ly * out->ly)
             out->lx = d.lx, out->ly = d.ly;

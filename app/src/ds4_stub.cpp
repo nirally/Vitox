@@ -10,6 +10,11 @@ void set_settings(const Settings &) {}
 TransportStatus status() { return {}; }
 void rediscover() {}
 bool debug_overlay() { return false; }
+bool touch_indicator() { return false; }
+bool touches(VitoxPadTouch out[2]) {
+    out[0] = out[1] = VitoxPadTouch{};
+    return false;
+}
 bool latest(Sample &, bool &fresh) {
     fresh = false;
     return false;

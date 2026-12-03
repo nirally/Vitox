@@ -109,6 +109,7 @@ void overlay_state(VitoxOverlayTick *out);   // advances the quick menu to now (
 void overlay_session(bool active);           // a game session starts (true) / ends (false): resets the menu
 void ui_script_load(const std::wstring &path); // DIAGNOSTIC scripted buttons (vitox-launch.txt ui_script=)
 bool host_pad_poll(VitoxPadReading *out);    // every connected gamepad OR'ed (launcher UI; independent of host_input_start)
+bool host_pad_ds4_glyphs();                  // 0.4.0.2: launcher hints in DS4 style (the DS4 was used last, or only it is there)
 // 0.0.26.0 controller settings (host_input.cpp; launcher Settings > Input): applied to the game's pad reads only
 constexpr uint8_t kInputNone = 0xFF;
 struct InputConfig {
@@ -181,7 +182,8 @@ OverlayInfo overlay_info();
 // renders the panel (4w x h, premultiplied BGRA rows of 4w*4 bytes); k = pixel scale (1 = 1080p)
 // 0.0.28.0: 4 variants (w each; OFF normal | OFF confirm | ON normal | ON confirm), items[0] = Statistics Overlay,
 // items[1] = Return to Launcher
-bool overlay_render_panel(uint32_t w, uint32_t h, float k, std::vector<uint8_t> &bgra, OverlayItemRect items[2]);
+bool overlay_render_panel(uint32_t w, uint32_t h, float k, std::vector<uint8_t> &bgra, OverlayItemRect items[2],
+                          bool ds4_hints = false); // 0.4.0.3: A / B hints drawn as DS4 Cross / Circle
 
 // Resolve an export at runtime without a static import. Logs nothing.
 FARPROC resolve(const wchar_t *module, const char *fn);

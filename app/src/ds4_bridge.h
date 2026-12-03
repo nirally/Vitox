@@ -100,6 +100,7 @@ struct Settings {
     std::string manual_ip;
     RearHold rear = RearHold::Touchpad;
     bool debug_overlay = false;
+    bool touch_indicator = true; // 0.4.0.2: show where the finger is on the DS4 touchpad (the touch cursor)
 };
 std::string target_of(const Settings &s); // the IP the transport subscribes to ("" = automatic)
 
@@ -110,6 +111,8 @@ void set_settings(const Settings &s); // saved at once; starts / stops / retarge
 TransportStatus status();
 void rediscover();
 bool debug_overlay(); // the in-game DS4 debug overlay is on (cheap: an atomic)
+bool touch_indicator(); // 0.4.0.2: draw the touch cursor while a finger is on the DS4 touchpad (cheap: an atomic)
+bool touches(VitoxPadTouch out[2]); // 0.4.0.2: fingers of the newest fresh sample (no motion side effects); false = none
 
 // newest sample (false = none yet); `fresh` = arrived within the 200 ms failsafe window and conn = 1
 bool latest(Sample &out, bool &fresh);
