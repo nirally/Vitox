@@ -81,6 +81,7 @@ param(
     [string]$Ui, # 0.1.32 (launcher 0.0.25.0): vitox-launch.txt ui= (visual runs: launcher = the library UI opens, direct = boot -App at once)
     [string]$UiScript, # 0.1.32 (DIAGNOSTIC): scripted pad buttons for the launcher UI / quick menu, uploaded as ui-script.txt
     [string]$Profiles, # 0.1.32: per-title launch profiles for the library UI, uploaded as homebrew\vitox-profiles.txt
+    [string]$Bisect, # 0.1.x (One X SM 5.1 DIAGNOSTIC): a text file with a bisect level, uploaded as homebrew\vitox-bisect.txt
     [string]$SgdbKey, # 0.1.33 (launcher 0.0.26.0): a text file with the user's SteamGridDB API key, uploaded as homebrew\steamgriddb-key.txt (the launcher imports it)
     [ValidateSet('homebrew', 'app-staging')]
     [string]$AppRoot,
@@ -1493,6 +1494,7 @@ function Invoke-HomebrewSelect {
     Connect-Console $cfg
     # M9A.2C: -AppRoot app-staging selects from DevelopmentFiles\Vitox\app-staging (vitox-launch.txt stays in homebrew)
     $root = if ($AppRoot -eq 'app-staging') { $script:AppStagingRoot } else { $script:HomebrewRoot }
+    if (-not $DryRun) { $null = Confirm-DevFolder (Split-Path -Parent $script:HomebrewRoot) (Split-Path -Leaf $script:HomebrewRoot) } # a console set up only by USB install has no homebrew folder
     $s = Select-RemoteApp @(Get-RemoteHomebrew $root) $App
     if (-not $s.Hit) { Fail "homebrew-select refused (DevelopmentFiles$root): $($s.Why)" }
     $hit = $s.Hit
@@ -1523,7 +1525,7 @@ function Invoke-HomebrewSelect {
     }
     # 0.1.32 (launcher 0.0.25.0): the library UI mode, its DIAGNOSTIC scripted buttons and the per-title profiles
     if ($Ui) { $text += "ui=$Ui`n" }
-    foreach ($up in @(@{ Src = $UiScript; Name = 'ui-script.txt'; Key = 'ui_script' }, @{ Src = $Profiles; Name = 'vitox-profiles.txt'; Key = '' }, @{ Src = $SgdbKey; Name = 'steamgriddb-key.txt'; Key = '' })) {
+    foreach ($up in @(@{ Src = $UiScript; Name = 'ui-script.txt'; Key = 'ui_script' }, @{ Src = $Profiles; Name = 'vitox-profiles.txt'; Key = '' }, @{ Src = $SgdbKey; Name = 'steamgriddb-key.txt'; Key = '' }, @{ Src = $Bisect; Name = 'vitox-bisect.txt'; Key = '' })) {
         if (-not $up.Src) { continue }
         if (-not (Test-Path -LiteralPath $up.Src -PathType Leaf)) { Fail "file not found: $($up.Src)" }
         $full = (Resolve-Path -LiteralPath $up.Src).Path

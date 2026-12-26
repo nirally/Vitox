@@ -61,7 +61,9 @@ extern "C" HMODULE WINAPI vitox_bfs_get_module_handle(LPCWSTR name) {
 }
 
 extern "C" FARPROC WINAPI vitox_bfs_get_proc_address(HMODULE module, LPCSTR name) {
-    const FARPROC p = GetProcAddress(module, name);
+    // 0.5.0.70: opening relative to a folder handle is denied on USB drives (measured, 0xC0000022); without NtCreateFile
+    // Boost opens the full path, which works everywhere.
+    const FARPROC p = strcmp(name, "NtCreateFile") == 0 ? nullptr : GetProcAddress(module, name);
     std::lock_guard<std::mutex> lock(g_lookup_mutex);
     if (g_lookups < 16) {
         strncpy_s(g_lookup[g_lookups].name, name, _TRUNCATE);

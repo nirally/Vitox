@@ -308,15 +308,127 @@ const VitoxSelectedImport kTable[] = { VITOX_ALL_IMPORTS(X) };
 #undef X
 
 std::mutex g_stats_mutex;
-std::map<uint32_t, std::pair<unsigned, bool>> g_stats; // nid -> (calls, resolved)
+std::map<uint32_t, std::pair<unsigned, bool>> g_stats; // nid -> (calls, resolved): unselected NIDs + threads that ended
+
+// 0.5.0.80 PERF: open addressing over the selected NIDs (NIDs are hash values already)
+constexpr size_t kSlots = 4096;
+static_assert(std::size(kTable) * 2 <= kSlots, "import table: use more slots");
+// 0.5.0.85 PERF fast imports: these never wait, never call guest code and never look at the thread's registers or state.
+// The graphics ones only for an immediate context (a deferred one asks the game for memory through a callback).
+constexpr std::string_view kFastPlain[] = {
+    "sceGxmSetUniformDataF", "sceGxmProgramParameterGetName", "sceGxmProgramParameterGetResourceIndex",
+    "sceGxmProgramFindParameterByName", "sceGxmProgramGetDefaultUniformBufferSize", "sceGxmTextureGetData", "sceGxmTextureGetWidth",
+    "sceGxmTextureGetHeight", "sceGxmTextureGetFormat", "sceKernelGetThreadId", "sceKernelGetTLSAddr", "sceKernelGetProcessTimeWide",
+    "sceKernelGetProcessTimeLow", "sceClibMemcpy", "sceClibMemset", "sceClibMemcmp", "sceClibMemmove", "sceClibStrncmp", "sceClibStrcmp"
+};
+constexpr std::string_view kFastContext[] = {
+    "sceGxmDraw", "sceGxmDrawInstanced", "sceGxmDrawPrecomputed", "sceGxmReserveFragmentDefaultUniformBuffer",
+    "sceGxmReserveVertexDefaultUniformBuffer", "sceGxmSetBackDepthBias", "sceGxmSetBackDepthFunc", "sceGxmSetBackDepthWriteEnable",
+    "sceGxmSetBackFragmentProgramEnable", "sceGxmSetBackPolygonMode", "sceGxmSetBackStencilFunc", "sceGxmSetBackStencilRef",
+    "sceGxmSetCullMode", "sceGxmSetFragmentDefaultUniformBuffer", "sceGxmSetFragmentProgram", "sceGxmSetFragmentTexture",
+    "sceGxmSetFragmentUniformBuffer", "sceGxmSetFrontDepthBias", "sceGxmSetFrontDepthFunc", "sceGxmSetFrontDepthWriteEnable",
+    "sceGxmSetFrontFragmentProgramEnable", "sceGxmSetFrontPolygonMode", "sceGxmSetFrontStencilFunc", "sceGxmSetFrontStencilRef",
+    "sceGxmSetFrontVisibilityTestEnable", "sceGxmSetFrontVisibilityTestIndex", "sceGxmSetFrontVisibilityTestOp",
+    "sceGxmSetPrecomputedFragmentState", "sceGxmSetPrecomputedVertexState", "sceGxmSetRegionClip", "sceGxmSetTwoSidedEnable",
+    "sceGxmSetVertexDefaultUniformBuffer", "sceGxmSetVertexProgram", "sceGxmSetVertexStream", "sceGxmSetVertexTexture",
+    "sceGxmSetVertexUniformBuffer", "sceGxmSetViewport", "sceGxmSetViewportEnable"
+};
+
+struct ImportSlots {
+    VitoxImportSlot slot[kSlots];
+    ImportSlots() {
+        for (const auto &e : kTable) {
+            size_t i = e.nid & (kSlots - 1);
+            while (slot[i].nid && slot[i].nid != e.nid)
+                i = (i + 1) & (kSlots - 1);
+            if (slot[i].nid)
+                continue; // listed twice: the first one counts, as in the linear search
+            const std::string_view name = e.name;
+            slot[i].nid = e.nid;
+            slot[i].sel = &e;
+            slot[i].is_write = name == "sceIoWrite";
+            slot[i].is_open = name.find("Open") != std::string_view::npos
+                && (name.starts_with("sceIo") || name.starts_with("_sceIo") || name.find("Fios") != std::string_view::npos);
+            slot[i].fast = std::ranges::contains(kFastPlain, name) ? 1 : std::ranges::contains(kFastContext, name) ? 2 : 0;
+        }
+    }
+} g_slots;
+
+// 0.5.0.80 PERF: each guest thread counts its own calls (one global lock and two maps per call before)
+struct ThreadCalls {
+    std::atomic<int> thread_id{ 0 };
+    std::atomic<uint32_t> last_nid{ 0 };
+    std::atomic<uint32_t> calls[kSlots]{};
+};
+std::vector<ThreadCalls *> g_thread_calls; // guarded by g_stats_mutex
+struct ThreadCallsHolder {
+    ThreadCalls *p = nullptr;
+    ~ThreadCallsHolder() {
+        if (!p)
+            return;
+        std::lock_guard<std::mutex> lock(g_stats_mutex);
+        for (size_t i = 0; i < kSlots; ++i)
+            if (const uint32_t c = p->calls[i].load(std::memory_order_relaxed)) {
+                auto &s = g_stats[g_slots.slot[i].nid];
+                s.first += c;
+                s.second = true;
+            }
+        std::erase(g_thread_calls, p);
+        delete p;
+    }
+};
+thread_local ThreadCallsHolder t_calls;
 
 } // namespace
 
-const VitoxSelectedImport *vitox_resolve_selected_import(uint32_t nid) {
-    for (const auto &e : kTable) // the selected set is small (< 64)
-        if (e.nid == nid)
-            return &e;
+VitoxImportSlot *vitox_import_slot(uint32_t nid) {
+    for (size_t i = nid & (kSlots - 1); g_slots.slot[i].nid; i = (i + 1) & (kSlots - 1))
+        if (g_slots.slot[i].nid == nid)
+            return &g_slots.slot[i];
     return nullptr;
+}
+
+// 0.5.0.85 PERF fast imports (see the header)
+bool vitox_gxm_context_immediate(const MemState &mem, uint32_t address); // m9a10_SceGxm.cpp
+extern bool (*vitox_fast_import)(CPUState &cpu, uint32_t nid);           // vx_dynarmic_cpu.cpp
+static EmuEnvState *g_fast_env = nullptr;
+extern int vitox_texdiag_mode;
+
+static bool fast_import(CPUState &cpu, uint32_t nid) {
+    if (vitox_texdiag_mode >= 60 && (vitox_texdiag_mode % 10 == 4 || vitox_texdiag_mode % 10 == 8)) // DIAGNOSTIC: 64/74 = without fast imports
+        return false;
+    VitoxImportSlot *const s = vitox_import_slot(nid);
+    ThreadCalls *const t = t_calls.p;
+    if (!s || !s->fast || !t) // !t: the thread's first call takes the normal way, which makes its counters
+        return false;
+    EmuEnvState &emuenv = *g_fast_env;
+    if ((s->fast == 2 && !vitox_gxm_context_immediate(emuenv.mem, cpu.get_reg(0))) || emuenv.kernel.debugger.watch_import_calls)
+        return false;
+    t->last_nid.store(nid, std::memory_order_relaxed);
+    std::atomic<uint32_t> &c = t->calls[s - g_slots.slot]; // only this thread writes it
+    c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    const CallResult result = (*s->sel->fn)(emuenv, cpu, cpu.thread_id);
+    if (s->fast == 2 && result.count && (result.regs[0] & 0xF0000000u) == 0x80000000u && s->notes.load(std::memory_order_relaxed) < 40
+        && s->notes.fetch_add(1, std::memory_order_relaxed) < 40) // the normal way logs errors in the launcher's call_import
+        LOG_INFO("Vitox [M9A.6] import {} thread {} (0x{:X}, 0x{:X}, 0x{:X}, 0x{:X}) -> 0x{:08X} ERROR (fast)", s->sel->name, cpu.thread_id,
+            cpu.get_reg(0), cpu.get_reg(1), cpu.get_reg(2), cpu.get_reg(3), result.regs[0]);
+    cpu.write_call_result(result);
+    cpu.clear_exclusive();
+    return true;
+}
+
+void vitox_fast_imports(EmuEnvState *emuenv) {
+    if (emuenv) {
+        g_fast_env = emuenv;
+        vitox_fast_import = fast_import;
+    } else {
+        vitox_fast_import = nullptr; // g_fast_env stays: a thread may be inside a call
+    }
+}
+
+const VitoxSelectedImport *vitox_resolve_selected_import(uint32_t nid) {
+    const VitoxImportSlot *s = vitox_import_slot(nid);
+    return s ? s->sel : nullptr;
 }
 
 void vitox_init_selected_libraries(EmuEnvState &emuenv) {
@@ -329,20 +441,33 @@ void vitox_init_selected_libraries(EmuEnvState &emuenv) {
     import_library_init_SceSharedFb(emuenv); // option 2
 }
 
-static std::map<int, uint32_t> g_last_nid; // M8D: per guest thread, the most recent import NID (shutdown diagnostics)
-
 void vitox_note_import_call(uint32_t nid, int thread_id, bool resolved) {
+    ThreadCalls *t = t_calls.p;
+    if (!t) {
+        t = t_calls.p = new ThreadCalls;
+        std::lock_guard<std::mutex> lock(g_stats_mutex);
+        g_thread_calls.push_back(t);
+    }
+    t->thread_id.store(thread_id, std::memory_order_relaxed);
+    t->last_nid.store(nid, std::memory_order_relaxed);
+    if (const VitoxImportSlot *s = resolved ? vitox_import_slot(nid) : nullptr) {
+        std::atomic<uint32_t> &c = t->calls[s - g_slots.slot]; // only this thread writes it
+        c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_stats_mutex);
     auto &s = g_stats[nid];
     ++s.first;
     s.second = resolved;
-    g_last_nid[thread_id] = nid;
 }
 
+// M8D: per guest thread, the most recent import NID (shutdown diagnostics)
 uint32_t vitox_last_import_nid(int thread_id) {
     std::lock_guard<std::mutex> lock(g_stats_mutex);
-    const auto it = g_last_nid.find(thread_id);
-    return it == g_last_nid.end() ? 0 : it->second;
+    for (const ThreadCalls *t : g_thread_calls)
+        if (t->thread_id.load(std::memory_order_relaxed) == thread_id)
+            return t->last_nid.load(std::memory_order_relaxed);
+    return 0;
 }
 
 // ---- M7B.6 DIAGNOSTIC (read-only): the guest arguments / data / GXM context state behind VITOX0003's draws ----
@@ -441,7 +566,15 @@ void vitox_observe_import_args(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid)
 unsigned vitox_import_stats(VitoxImportStat *out, unsigned max) {
     std::lock_guard<std::mutex> lock(g_stats_mutex);
     unsigned n = 0;
-    for (const auto &[nid, s] : g_stats) {
+    std::map<uint32_t, std::pair<unsigned, bool>> all = g_stats;
+    for (const ThreadCalls *t : g_thread_calls)
+        for (size_t i = 0; i < kSlots; ++i)
+            if (const uint32_t c = t->calls[i].load(std::memory_order_relaxed)) {
+                auto &s = all[g_slots.slot[i].nid];
+                s.first += c;
+                s.second = true;
+            }
+    for (const auto &[nid, s] : all) {
         if (n == max)
             break;
         const VitoxSelectedImport *imp = vitox_resolve_selected_import(nid);
@@ -453,6 +586,11 @@ unsigned vitox_import_stats(VitoxImportStat *out, unsigned max) {
 void vitox_import_stats_reset() {
     std::lock_guard<std::mutex> lock(g_stats_mutex);
     g_stats.clear();
+    for (ThreadCalls *t : g_thread_calls)
+        for (auto &c : t->calls)
+            c.store(0, std::memory_order_relaxed);
+    for (auto &s : g_slots.slot)
+        s.notes.store(0, std::memory_order_relaxed);
 }
 
 // ---- M8B.1 DIAGNOSTIC TRAP (runtime-exact import discovery; never used for acceptance runs) ----

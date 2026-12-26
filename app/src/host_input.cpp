@@ -507,7 +507,17 @@ void overlay_session(bool active) {
     }
 }
 
+static std::atomic<bool> g_script_used{ false };
+void ui_script_clear() {
+    std::lock_guard<std::mutex> lock(g_m);
+    if (!g_script.empty())
+        log_line(Log::Core, "vitox ui_script: cleared");
+    g_script.clear();
+}
+bool ui_script_used() { return g_script_used.load(); }
+
 void ui_script_load(const std::wstring &path) {
+    g_script_used = true;
     std::ifstream f(path);
     std::vector<ScriptPress> s;
     for (std::string line; f && std::getline(f, line);) {
@@ -732,6 +742,15 @@ void host_input_stop() {
 
 // 0.3.0.7 DIAGNOSTIC: a live button press from the harness (core launcher, live tap x >= 1000: bits = x - 1000 in the
 // ui_script layout, y = hold ms). Added to the scripted presses, so it reaches the game like a ui_script line.
+// 0.5.0.80: vitox_host_live_stick adds stick positions (left, right; up = -1)
+extern "C" void vitox_host_live_stick(uint32_t bits, int hold_ms, float lx, float ly, float rx, float ry) {
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto now = std::chrono::steady_clock::now();
+    if (g_script.empty())
+        g_script_t0 = now;
+    g_script.push_back(ScriptPress{ std::chrono::duration_cast<std::chrono::milliseconds>(now - g_script_t0).count() + 30, hold_ms > 0 ? hold_ms : 150, bits,
+        { lx, ly, rx, ry, 0, 0 }, true });
+}
 extern "C" void vitox_host_live_press(uint32_t bits, int hold_ms) {
     std::lock_guard<std::mutex> lock(g_m);
     const auto now = std::chrono::steady_clock::now();

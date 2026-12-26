@@ -36,7 +36,12 @@ float4 vs_main(uint id : SV_VertexID) : SV_Position {
 
 uint char_at(uint ln, uint i) {
     const uint idx = ln * 24 + i;
-    const uint4 w4 = text[idx >> 4];
+    // 0.5.0.31: no run-time index into the root constants. On the Xbox One X a dynamically indexed root-constant
+    // array (text[idx >> 4]) hung the GPU; select among constant-indexed elements instead.
+    const uint wi = idx >> 4;
+    uint4 w4 = text[0];
+    [unroll] for (uint j = 1; j < 6; ++j)
+        w4 = wi == j ? text[j] : w4;
     const uint q = (idx >> 2) & 3;
     const uint w = q == 0 ? w4.x : (q == 1 ? w4.y : (q == 2 ? w4.z : w4.w));
     return (w >> ((idx & 3) * 8)) & 0xFF;

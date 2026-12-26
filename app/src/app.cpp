@@ -1,15 +1,19 @@
 // Vitox M1 Probe - CoreApplication shell: lifecycle logging, probe runner and a
 // D3D11 + Direct2D status screen on the CoreWindow.
 #include "common.h"
+#include "usb_fs.h"
 #include "launcher_ui.h" // 0.0.25.0: the Vitox launcher (library + settings)
 #include "ds4_bridge.h"  // 0.3.1.0: the DS4 bridge (started here when its setting is on)
 #include "library_install.h" // 0.0.29.0: Settings > Library (show homebrew)
+#include "vitox_dxbc.h"     // 0.5.0.6: SM 5.1 shader path (Xbox One family experiment)
+extern "C" void vitox_cmd_thread_enable(bool on); // 0.5.0.82: compat/vitox_cmd_thread.h
 #include "game_config.h"     // 0.0.30.0: per-game settings (game menu)
 
 #include <vitox_homebrew_launcher.h>
 
 #include <d2d1_1.h>
 #include <d3d11_1.h>
+#include <d3d12.h>
 #include <dwrite.h>
 #include <dxgi1_3.h>
 #include <wincodec.h>
@@ -32,6 +36,12 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.System.Profile.h>
 #include <winrt/Windows.UI.Core.h>
+
+#if VITOX_USB_SELFTEST == 2
+namespace vitox {
+void usb_ui_test(const std::wstring &local_state, VitoxLaunchConfig &cfg); // usb_ui_test.cpp
+}
+#endif
 
 using namespace winrt;
 using namespace winrt::Windows::ApplicationModel;
@@ -65,7 +75,6 @@ void set_status(std::string Status::*field, const std::string &value) {
 using namespace vitox;
 
 namespace {
-
 LARGE_INTEGER g_process_start{};
 
 const char *activation_kind(ActivationKind k) {
@@ -107,11 +116,38 @@ std::string read_session_state() {
     return line;
 }
 
+// 0.5.0.4: set by Graphics::init when this console cannot render games (empty = fine)
+std::wstring g_game_gpu_problem;
+
 class Graphics {
 public:
     bool init(CoreWindow const &window) {
         dpi_ = Windows::Graphics::Display::DisplayInformation::GetForCurrentView().LogicalDpi();
 
+        // 0.5.0.4: games render through Dozen (Vulkan on D3D12), which needs D3D12 + Shader Model 6.0 (DXIL).
+        // Xbox One family in Dev Mode: no D3D12 unless the console's default app type is Game, and then only SM 5.1.
+        // Check once here so the library can refuse a game with a clear message instead of a black screen.
+        {
+            com_ptr<ID3D12Device> d12;
+            const HRESULT h12 = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), d12.put_void());
+            unsigned max_fl = 0, sm = 0;
+            if (SUCCEEDED(h12)) {
+                const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D12_FEATURE_DATA_FEATURE_LEVELS fl{ ARRAYSIZE(want), want, {} };
+                if (SUCCEEDED(d12->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof(fl))))
+                    max_fl = fl.MaxSupportedFeatureLevel;
+                D3D12_FEATURE_DATA_SHADER_MODEL smd{ D3D_SHADER_MODEL_6_6 };
+                if (SUCCEEDED(d12->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smd, sizeof(smd))))
+                    sm = smd.HighestShaderModel;
+            }
+            if (FAILED(h12))
+                g_game_gpu_problem = L"this console gives Vitox no Direct3D 12 (set the default app type to Game in Dev Home, then restart)";
+            else if (sm < D3D_SHADER_MODEL_6_0 && !dxbc_install()) // 0.5.0.6 EXPERIMENT: SPIR-V -> HLSL -> DXBC instead of DXIL
+                g_game_gpu_problem = L"this console's graphics lack Shader Model 6, which Vitox games need (Xbox Series X|S required)";
+            vitox_cmd_thread_enable(dxbc_active()); // 0.5.0.82 PERF: Xbox One: GPU commands are recorded on a second (slow) core
+            log_line(Log::Lifecycle, "gfx: D3D12 check hr=0x%08lX max_fl=0x%04X shader_model=0x%02X -> games %s", static_cast<unsigned long>(h12), max_fl, sm,
+                g_game_gpu_problem.empty() ? "supported" : "NOT supported");
+        }
         const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL got{};
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -313,6 +349,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         SetEnvironmentVariableW(L"VITOX_LOCALSTATE", local_state_.c_str()); // 0.0.24.98: dzn XBSC bisect progress file
         const bool logs_ok = log_open(local_state_);
         crash_install(local_state_);
+        usbfs::install(); // 0.5.0.70: before the first drive is known, so before any path on one is used
         g_state_path = local_state_ + L"\\session_state.txt";
 
         LARGE_INTEGER f, now;
@@ -433,7 +470,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // 0.0.25.0: the Vitox launcher. A visual start opens the library (app= of vitox-launch.txt only preselects); a
         // headless run, ui=direct and the diagnostic scripted-input keys keep the direct boot of app= (harness runs). After
         // a direct visual run, and after every game, the library comes back.
+#if VITOX_USB_SELFTEST == 2
+        VitoxLaunchConfig base = vitox_launcher_read_config(kDevRoot);
+        usb_ui_test(local_state_, base);
+#else
         const VitoxLaunchConfig base = vitox_launcher_read_config(kDevRoot);
+#endif
         // 0.0.26.0: the controller settings (Settings > Input) apply to every game session, direct boots included
         if (!input_config_load(local_state_ + L"\\vitox-input.txt"))
             log_line(Log::Core, "vitox input config: none saved (defaults)");
@@ -449,18 +491,41 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         const bool direct = m8a_headless || base.ui_direct || base.auto_touch[0] || base.auto_stick[0] || base.ime_input[0];
         log_line(Log::Lifecycle, "launcher: presenter=%s ui=%s%s", m8a_headless ? "headless" : "visual", direct ? "direct (boot app=)" : "launcher (library)",
             base.ui_script[0] ? " | ui_script (DIAGNOSTIC)" : "");
+#if VITOX_USB_SELFTEST == 2
+        if (base.ui_script[0])
+            ui_script_load(local_state_ + L"\\usbtest-script.txt");
+        else
+#endif
         if (base.ui_script[0])
             ui_script_load(std::wstring(kDevRoot) + L"\\homebrew\\" + widen(base.ui_script));
         if (!m8a_headless)
             gfx_.release();
         if (direct) {
             graphics_session_begin();
-            run_probe("M8A", [this, &window] {
-                set_status(&Status::m6c, probe_m8a(winrt::get_unknown(window), 1920, 1080, [] {
+            run_probe("M8A", [this, &window, &base] {
+                // 0.5.0.78: a scripted test run starts a game with the profile a library start gives it
+                VitoxLaunchConfig cfg = base;
+                bool profile = false;
+                if (base.ui_script[0]) {
+                    std::vector<VitoxAppInfo> apps(256);
+                    apps.resize(vitox_launcher_discover(kDevRoot, apps.data(), 256));
+                    for (const VitoxAppInfo &a : apps)
+                        if (!profile && strcmp(a.folder, base.app) == 0 && strcmp(a.app_root, base.app_root) == 0) {
+                            cfg = vitox_launcher_config_for(kDevRoot, &a);
+                            memcpy(cfg.auto_touch, base.auto_touch, sizeof(cfg.auto_touch));
+                            memcpy(cfg.auto_stick, base.auto_stick, sizeof(cfg.auto_stick));
+                            cfg.timeout_s = base.timeout_s;
+                            cfg.no_timeout = false;
+                            profile = true;
+                        }
+                }
+                bool quit = false;
+                set_status(&Status::m6c, probe_m8a_with(winrt::get_unknown(window), 1920, 1080, [] {
                     CoreWindow::GetForCurrentThread().Dispatcher().ProcessEvents(CoreProcessEventsOption::ProcessAllIfPresent);
-                }, local_state_));
+                }, local_state_, profile ? &cfg : nullptr, profile ? &quit : nullptr));
             });
             graphics_session_end();
+            ui_script_clear(); // what is left of the script belongs to the game, not to the library that opens next
         }
         if (!m8a_headless)
             run_launcher(window, base);
@@ -570,6 +635,11 @@ private:
                 toast = L"Cannot start " + title + L": " + widen(cfg.error);
                 continue;
             }
+            if (!g_game_gpu_problem.empty()) {
+                log_line(Log::Lifecycle, "launcher: session %u refused: console graphics cannot run games", sessions);
+                toast = L"Cannot start " + title + L": " + g_game_gpu_problem;
+                continue;
+            }
             overlay_set_info({ title, widen(c.app.title_id), std::wstring(c.app.dir) + L"\\sce_sys\\icon0.png" });
             bool quit = false;
             std::string result;
@@ -585,6 +655,7 @@ private:
             std::atomic<bool> session_done{ false };
             std::thread quit_watchdog([&session_done] {
                 std::chrono::steady_clock::time_point since{};
+                bool stacks_logged = false;
                 while (!session_done.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
                     if (!overlay_quit_pending()) {
@@ -594,6 +665,10 @@ private:
                     const auto now = std::chrono::steady_clock::now();
                     if (since == std::chrono::steady_clock::time_point{})
                         since = now;
+                    if (!stacks_logged && now - since > std::chrono::seconds(5)) { // 0.5.0.99: what it hangs on
+                        stacks_logged = true;
+                        vitox_launcher_log_thread_stacks("Return to Launcher still running after 5 s");
+                    }
                     if (now - since > std::chrono::seconds(15)) {
                         log_line(Log::Lifecycle, "launcher: Return to Launcher still running after 15 s -> restarting Vitox (shutdown watchdog)");
                         log_checkpoint("m9a4 cp app: shutdown watchdog restart");
@@ -622,6 +697,8 @@ private:
                 toast = title + L" stopped: it needs a system function Vitox does not support yet";
             else if (result.find("exit=0") != std::string::npos)
                 toast = title + L" exited";
+            else if (result.find("content=PROTECTED") != std::string::npos)
+                toast = title + L" could not start: its license is missing. Please install the game again";
             else if (result.find("not-run") != std::string::npos)
                 // 0.0.27.1: the guest never ran (a module or import check failed before its first instruction): say so
                 toast = title + L" could not start - see the Vitox log for the reason";

@@ -108,6 +108,8 @@ extern const wchar_t *const kDevRoot; // D:\DevelopmentFiles\Vitox
 void overlay_state(VitoxOverlayTick *out);   // advances the quick menu to now (same as the VitoxHostInput hook)
 void overlay_session(bool active);           // a game session starts (true) / ends (false): resets the menu
 void ui_script_load(const std::wstring &path); // DIAGNOSTIC scripted buttons (vitox-launch.txt ui_script=)
+void ui_script_clear(); // 0.5.0.78: drop the presses that are left
+bool ui_script_used(); // 0.5.0.78: this run had scripted presses (they never answer a question for the user)
 bool host_pad_poll(VitoxPadReading *out);    // every connected gamepad OR'ed (launcher UI; independent of host_input_start)
 bool host_pad_ds4_glyphs();                  // 0.4.0.2: launcher hints in DS4 style (the DS4 was used last, or only it is there)
 // 0.0.26.0 controller settings (host_input.cpp; launcher Settings > Input): applied to the game's pad reads only

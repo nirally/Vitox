@@ -2,6 +2,7 @@
 #include "library_install.h"
 
 #include "common.h"
+#include "storage.h" // 0.5.0.65: games on the console or on a USB drive
 
 #include <miniz.h>
 #include <vitox_nonpdrm.h> // 0.0.29.1 (core vitox_pfs.lib)
@@ -71,6 +72,14 @@ std::wstring normalize_folder(std::wstring f) {
     return f;
 }
 
+#if VITOX_USB_SIM || VITOX_USB_SELFTEST
+const char *const kStorageKey = "game_storage_sim="; // DIAGNOSTIC build: a test never answers the question for the user
+#else
+const char *const kStorageKey = "game_storage=";
+#endif
+
+std::wstring g_storage_loaded; // the answer in the file at the start (0.5.0.78)
+
 void library_save_locked() {
     if (g_ldir.empty())
         return;
@@ -79,6 +88,13 @@ void library_save_locked() {
     f << "# launcher UI sounds (Settings > Library)" << char(10) << "ui_sounds=" << (g_ui_sounds ? 1 : 0) << char(10);
     f << "# USB install folder: empty = the whole drive, else a folder from the drive's root (\\ = the root)\ninstall_folder="
       << utf8(g_install_folder) << "\n";
+    std::wstring v = storage::setting_text();
+#if !(VITOX_USB_SIM || VITOX_USB_SELFTEST)
+    if (ui_script_used()) // 0.5.0.78: a scripted press never answers the storage question for the user
+        v = g_storage_loaded;
+#endif
+    if (!v.empty())
+        f << "# where games are installed: console, or usb:<volume serial of the drive>\n" << kStorageKey << utf8(v) << "\n";
 }
 } // namespace
 
@@ -96,7 +112,10 @@ void library_load(const std::wstring &local_state) {
             g_ui_sounds = line.back() == '1';
         else if (line.rfind("install_folder=", 0) == 0)
             g_install_folder = normalize_folder(from_utf8(line.substr(15)));
+        else if (line.rfind(kStorageKey, 0) == 0)
+            storage::set_from_text(from_utf8(line.substr(strlen(kStorageKey))));
     }
+    g_storage_loaded = storage::setting_text();
     log_line(Log::Lifecycle, "vitox library: show homebrew %s%s | USB install folder %s", g_show_homebrew ? "ON" : "OFF", found ? "" : " [default]",
         g_install_folder.empty() ? "(whole drive)" : utf8(g_install_folder).c_str());
 }
@@ -109,6 +128,12 @@ void library_set_ui_sounds(bool on) {
     std::lock_guard<std::mutex> lock(g_lm);
     g_ui_sounds = on;
     library_save_locked();
+}
+
+void library_save() {
+    std::lock_guard<std::mutex> lock(g_lm);
+    library_save_locked();
+    log_line(Log::Lifecycle, "vitox library: game storage %s, saved", utf8(storage::setting_text()).c_str());
 }
 
 std::wstring library_install_folder() {
@@ -328,6 +353,38 @@ struct Installer::Impl {
     std::vector<Root> roots; // parallel to s.items
 
     explicit Impl(std::wstring d) : dev(std::move(d)) {}
+
+    // 0.5.0.65: where a title's game, DLC and temporary files go: next to the game when it is installed already (console
+    // or USB), else the storage chosen in Settings > Library > Game Storage
+    struct Place {
+        bool usb = false;
+        fs::path game, dlc, work;
+        std::wstring label;   // "the console" / "USB Drive (E:)"
+        std::wstring problem; // not empty: the chosen drive is not connected
+    };
+    Place console_place(const std::wstring &tid) const {
+        const fs::path d(dev);
+        return { false, d / L"app-staging" / tid, d / L"vita-fs" / L"ux0" / L"addcont" / tid, d / L".vitox-install", L"the console", {} };
+    }
+    static Place usb_place(const storage::Drive &d, const std::wstring &tid) {
+        const fs::path v(d.vitox());
+        return { true, v / L"games" / tid, v / L"dlc" / tid, v / L".work", d.name, {} };
+    }
+    Place place(const std::wstring &tid) const {
+        Place p = console_place(tid);
+        if (path_exists(p.game / L"eboot.bin"))
+            return p;
+        for (const storage::Drive &d : storage::drives())
+            if (Place u = usb_place(d, tid); path_exists(u.game / L"eboot.bin"))
+                return u;
+        if (!storage::usb())
+            return p;
+        storage::Drive d;
+        if (storage::chosen_drive(d))
+            return usb_place(d, tid);
+        p.problem = L"Connect the USB drive chosen for games, or change it in Settings > Library > Game Storage";
+        return p;
+    }
     ~Impl() {
         stop = true;
         join();
@@ -397,6 +454,10 @@ struct Installer::Impl {
         using namespace winrt::Windows::Storage;
         std::error_code ec;
         fs::remove_all(fs::path(dev) / L".vitox-install", ec); // what an interrupted installation left
+        storage::refresh();
+        for (const storage::Drive &d : storage::drives())
+            if (path_exists(fs::path(d.vitox()) / L".work"))
+                fs::remove_all(fs::path(d.vitox()) / L".work", ec);
         std::vector<Source> found;
         unsigned drives = 0, folder_found = 0;
         const auto t0 = GetTickCount64();
@@ -452,6 +513,8 @@ struct Installer::Impl {
                 while (folder.size() > 1 && folder[0] == L'\\' && folder[1] == L'\\')
                     folder.erase(0, 1);
                 src.info.folder = folder.empty() ? L"\\" : folder;
+                if (_wcsnicmp(src.info.folder.c_str(), L"\\Vitox\\games\\", 13) == 0 || _wcsnicmp(src.info.folder.c_str(), L"\\Vitox\\dlc\\", 11) == 0)
+                    continue; // 0.5.0.65: a file of an installed game, not an archive to install
                 try {
                     src.info.size = f.GetBasicPropertiesAsync().get().Size();
                 } catch (...) {
@@ -477,6 +540,8 @@ struct Installer::Impl {
             s.files.push_back(src.info);
         s.drives = drives;
         s.message = drives == 0 ? L"No USB drive found. Connect a USB drive to the console, then press Y to look again."
+            : s.files.empty() && storage::drives().empty() && !storage::unreadable().empty()
+            ? L"The Xbox cannot read this USB drive. Check it on a PC: it must be formatted as NTFS or exFAT."
             : !only.empty() && folder_found == 0
             ? L"The install folder " + only + L" is not on the USB drive. Choose another folder in Settings > Library, or create it and copy your archives there."
             : s.files.empty() && !only.empty()
@@ -669,7 +734,6 @@ struct Installer::Impl {
             return std::any_of(items.begin(), items.end(), [&](const Item &x) { return x.kind == Kind::Game && x.title_id == tid && x.installable; });
         };
         // pass 2: destination + the checks that need it
-        const fs::path staging = fs::path(dev) / L"app-staging";
         const fs::path licenses = fs::path(dev) / L"vita-fs" / L"ux0" / L"license";
         static const wchar_t kNonPdrmNote[] = L"Encrypted (NoNpDrm): decrypted while installing";
         for (size_t i = 0; i < items.size(); ++i) {
@@ -681,10 +745,16 @@ struct Installer::Impl {
             if (it.installable && work_bin && it.content_id.empty())
                 it.installable = false, it.problem = L"The NoNpDrm dump's param.sfo has no CONTENT_ID";
             fs::path dest;
+            const Place at = place(it.title_id);
+            if (it.installable && it.kind != Kind::Homebrew && !at.problem.empty())
+                it.installable = false, it.problem = at.problem;
+            it.usb = at.usb && it.kind != Kind::Homebrew;
+            it.where = it.usb ? at.label : L"the console";
+            it.work = (it.usb ? at.work : fs::path(dev) / L".vitox-install").wstring();
             switch (it.kind) {
             case Kind::Game:
             case Kind::Homebrew:
-                dest = it.kind == Kind::Game ? staging / it.title_id : homebrew_dest(tid);
+                dest = it.kind == Kind::Game ? at.game : homebrew_dest(tid);
                 if (it.installable && !by_name.count(r.prefix + "eboot.bin"))
                     it.installable = false, it.problem = L"There is no eboot.bin in this app";
                 if (it.installable && work_bin)
@@ -695,7 +765,7 @@ struct Installer::Impl {
                 it.replaces = path_exists(dest);
                 break;
             case Kind::Update:
-                dest = staging / it.title_id;
+                dest = at.game;
                 it.replaces = true;
                 if (it.installable && !path_exists(dest / L"eboot.bin") && !game_in_zip(it.title_id))
                     it.installable = false, it.problem = L"Install the game first: " + it.title_id + L" is not in the library";
@@ -709,7 +779,9 @@ struct Installer::Impl {
                         for (const Item &g : items)
                             if (g.kind == Kind::Game && g.title_id == it.title_id && g.installable)
                                 game_cid = g.content_id, game_nonpdrm_here = g.nonpdrm || by_name.count(roots[&g - items.data()].prefix + "sce_sys/package/work.bin");
-                        const fs::path rif = licenses / it.title_id / (game_cid + L".rif");
+                        fs::path rif = licenses / it.title_id / (game_cid + L".rif");
+                        if (const fs::path u = dest.parent_path().parent_path() / L"license" / it.title_id / (game_cid + L".rif"); it.usb && !path_exists(rif) && path_exists(u))
+                            rif = u; // 0.6: the game came with its drive
                         if (!game_cid.empty() && (game_nonpdrm_here || path_exists(rif)))
                             it.nonpdrm = true, it.license_src = rif.wstring(), it.note = L"Encrypted: decrypted with its game's license";
                         else
@@ -726,9 +798,9 @@ struct Installer::Impl {
                     it.installable = false, it.problem = L"The DLC's CONTENT_ID “" + it.content_id + L"” is not valid";
                 if (it.installable && work_bin)
                     it.nonpdrm = true;
-                dest = fs::path(dev) / L"vita-fs" / L"ux0" / L"addcont" / it.title_id / widen(leaf_ok ? leaf : "-");
+                dest = at.dlc / widen(leaf_ok ? leaf : "-");
                 it.replaces = path_exists(dest);
-                if (it.installable && !path_exists(staging / it.title_id / L"eboot.bin") && !game_in_zip(it.title_id))
+                if (it.installable && !path_exists(at.game / L"eboot.bin") && !game_in_zip(it.title_id))
                     it.note = L"Its game (" + it.title_id + L") is not installed yet";
                 else if (it.nonpdrm)
                     it.note = kNonPdrmNote;
@@ -741,17 +813,34 @@ struct Installer::Impl {
                 it.replaces ? " (replaces/merges)" : "", it.nonpdrm ? (" | NoNpDrm, license " + (it.license_src.empty() ? std::string("work.bin") : narrow(it.license_src))).c_str() : "",
                 it.installable ? "" : (" | NOT INSTALLABLE: " + narrow(it.problem)).c_str());
         }
-        uint64_t need = 0;
-        for (const Item &it : items)
-            if (it.installable)
-                need += it.bytes * (it.nonpdrm ? 2 : 1); // the encrypted copy is kept until its decryption finished
-        ULARGE_INTEGER avail{}, total{}, free_all{};
-        const bool got_space = GetDiskFreeSpaceExW(dev.c_str(), &avail, &total, &free_all) != 0;
+        // 0.5.0.65: per volume (the console, a USB drive); the one shown is the first that is too small, else the first used
+        struct Volume {
+            std::wstring root, where;
+            uint64_t need = 0, free = 0;
+            bool known = false, ok = true;
+        };
+        std::vector<Volume> vols;
+        for (const Item &it : items) {
+            if (!it.installable)
+                continue;
+            const std::wstring root = fs::path(it.work).root_path().wstring();
+            auto v = std::find_if(vols.begin(), vols.end(), [&](const Volume &x) { return x.root == root; });
+            if (v == vols.end()) {
+                Volume x{ root, it.where };
+                x.known = storage::free_space(it.work, x.free);
+                v = vols.insert(vols.end(), x);
+            }
+            v->need += it.bytes * (it.nonpdrm ? 2 : 1); // the encrypted copy is kept until its decryption finished
+            v->ok = !v->known || v->need + kSpaceMargin <= v->free;
+        }
+        const auto bad = std::find_if(vols.begin(), vols.end(), [](const Volume &x) { return !x.ok; });
+        const Volume shown = bad != vols.end() ? *bad : vols.empty() ? Volume{} : vols[0];
         std::lock_guard<std::mutex> lock(m);
         s.items = std::move(items);
-        s.need_bytes = need;
-        s.free_bytes = got_space ? avail.QuadPart : 0;
-        s.space_ok = !got_space || need + kSpaceMargin <= avail.QuadPart;
+        s.need_bytes = shown.need;
+        s.free_bytes = shown.free;
+        s.where = shown.where;
+        s.space_ok = shown.ok;
         s.message.clear();
         s.phase = Phase::Confirm;
         ++s.version;
@@ -801,7 +890,7 @@ struct Installer::Impl {
             CloseHandle(h);
             if (!ok)
                 return stop ? L"cancelled"
-                    : ctx.failed ? L"writing " + widen(rel) + L" failed (is the console storage full?)"
+                    : ctx.failed ? L"writing " + widen(rel) + L" failed (is the storage full, or was the USB drive removed?)"
                                  : L"the archive is damaged at " + widen(rel) + L" (" + miniz_error() + L")";
         }
         return {};
@@ -864,6 +953,16 @@ struct Installer::Impl {
             log_line(Log::Lifecycle, "installer: license %s -> %s\\%s.rif %s", cid.c_str(), narrow(dst.wstring()).c_str(), cid.c_str(), ec ? ec.message().c_str() : "OK");
             if (ec)
                 return L"the license could not be installed (" + widen(ec.message()) + L")";
+            if (it.usb && it.kind == Kind::Game) { // 0.6: <drive>\Vitox\license\<TITLE_ID>, beside games: the drive works on another Xbox too
+                const fs::path udst = fs::path(it.dest).parent_path().parent_path() / L"license" / widen(cid.substr(7, 9));
+                fs::create_directories(udst, ec);
+                std::ofstream o(udst / (widen(cid) + L".rif"), std::ios::binary | std::ios::trunc);
+                o.write(b.data(), static_cast<std::streamsize>(b.size()));
+                o.close();
+                log_line(Log::Lifecycle, "installer: license on the USB drive: %s", o.fail() ? "FAILED" : "OK");
+                if (o.fail())
+                    return L"the license could not be written to the USB drive";
+            }
         }
         if (it.kind == Kind::Game || path_exists(dec / L"eboot.bin")) {
             std::ifstream f(dec / L"eboot.bin", std::ios::binary);
@@ -896,15 +995,21 @@ struct Installer::Impl {
         }
         done = 0;
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return static_cast<int>(items[a].kind) < static_cast<int>(items[b].kind); });
-        const fs::path work = fs::path(dev) / L".vitox-install";
         std::error_code ec;
-        fs::remove_all(work, ec);
-        fs::create_directories(work, ec);
+        std::vector<fs::path> works; // on the volume an item is installed to, so that it can be renamed into place
+        for (size_t i : order)
+            if (std::find(works.begin(), works.end(), fs::path(items[i].work)) == works.end())
+                works.push_back(items[i].work);
+        for (const fs::path &w : works) {
+            fs::remove_all(w, ec);
+            fs::create_directories(w, ec);
+        }
         log_line(Log::Lifecycle, "installer: install %u item(s) from '%s'", static_cast<unsigned>(order.size()), narrow(s.archive).c_str());
         unsigned n = 0;
         for (size_t i : order) {
             Item &it = items[i];
             std::wstring err;
+            const fs::path work(it.work);
             const fs::path dest(it.dest), tmp = work / (L"new-" + std::to_wstring(n)), old = work / (L"old-" + std::to_wstring(n)),
                                           dec = work / (L"dec-" + std::to_wstring(n));
             ++n;
@@ -962,7 +1067,8 @@ struct Installer::Impl {
             }
             ++s.version;
         }
-        fs::remove_all(work, ec);
+        for (const fs::path &w : works)
+            fs::remove_all(w, ec);
         close_zip();
         std::lock_guard<std::mutex> lock(m);
         s.cancelled = stop;
@@ -1209,15 +1315,33 @@ std::wstring uninstall(const std::wstring &dev_root, const std::wstring &local_s
     const auto plain = [](const std::string &s) {
         return !s.empty() && s != "." && s != ".." && s.find_first_of("/\\:") == std::string::npos;
     };
-    if ((app_root != "homebrew" && app_root != "app-staging") || !plain(folder) || !valid_title_id(title_id))
+    const bool usb = app_root == "usb"; // 0.5.0.65: <drive>\Vitox\games\<TITLE_ID> of a connected drive
+    if ((app_root != "homebrew" && app_root != "app-staging" && !usb) || !plain(folder) || !valid_title_id(title_id))
         return L"refused: not an installed library app";
     const fs::path dev(dev_root), ux0 = dev / L"vita-fs" / L"ux0";
     const fs::path tid = widen(title_id);
-    std::vector<fs::path> targets{ dev / widen(app_root) / widen(folder) };
+    std::vector<fs::path> targets;
+    if (usb) {
+        if (folder != title_id)
+            return L"refused: not an installed library app";
+        for (const storage::Drive &d : storage::drives())
+            if (fs::path v(d.vitox()); path_exists(v / L"games" / tid)) {
+                targets.push_back(v / L"games" / tid);
+                if (!shared_title_id) {
+                    targets.push_back(v / L"dlc" / tid);
+                    targets.push_back(v / L"license" / tid);
+                }
+                break; // the copy the library lists
+            }
+        if (targets.empty())
+            return L"the USB drive is not connected";
+    } else {
+        targets.push_back(dev / widen(app_root) / widen(folder));
+    }
     if (!shared_title_id) {
         targets.push_back(ux0 / L"app" / tid);
         targets.push_back(ux0 / L"addcont" / tid);
-        if (app_root == "app-staging")
+        if (app_root == "app-staging" || usb)
             targets.push_back(ux0 / L"license" / tid);
         if (delete_saves)
             targets.push_back(ux0 / L"user" / L"00" / L"savedata" / tid);

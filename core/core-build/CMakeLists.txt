@@ -324,10 +324,27 @@ void vitox_turn_acquire(const void *t, const char *name, SceInt32 aff, int prio,
             vitox_turn_release(this); // Vitox 0.3.3.30
             return exit.value;
         }]=])
-list(REMOVE_ITEM VITOX_CORE_VITA3K_SOURCES vita3k/kernel/src/load_self.cpp vita3k/kernel/src/thread.cpp vita3k/kernel/src/sync_primitives.cpp)
+# 0.5.0.85 PERF: FAST IMPORTS. A system call left the CPU emulator, went through the thread's run loop (its lock twice, the
+# core turn, the exclusive monitor) and entered the emulator again: 0.7 us on the Xbox One, and a game makes 350 000 calls a
+# second. Calls that only touch their arguments (vitox_import_dispatch.cpp has the list) now run inside the SVC callback and
+# the guest code just goes on; everything else takes the normal way.
+vitox_substitute(vita3k/cpu/src/dynarmic_cpu.cpp vx_dynarmic_cpu.cpp
+[=[class ArmDynarmicCallback : public Dynarmic::A32::UserCallbacks {]=]
+[=[bool (*vitox_fast_import)(CPUState &cpu, uint32_t nid) = nullptr; // Vitox 0.5.0.85 (vitox_import_dispatch.cpp)
+
+class ArmDynarmicCallback : public Dynarmic::A32::UserCallbacks {]=]
+[=[    void CallSVC(uint32_t) override {
+]=]
+[=[    void CallSVC(uint32_t) override {
+        // Vitox 0.5.0.85: the PC is the stub's return instruction, the NID is the word after it (as in run())
+        if (vitox_fast_import && vitox_fast_import(cpu, *Ptr<uint32_t>(cpu.jit->Regs()[arm::REG_PC] + arm::ARM_INSTRUCTION_SIZE).get(cpu.mem)))
+            return;
+]=])
+list(REMOVE_ITEM VITOX_CORE_VITA3K_SOURCES vita3k/kernel/src/load_self.cpp vita3k/kernel/src/thread.cpp vita3k/kernel/src/sync_primitives.cpp vita3k/cpu/src/dynarmic_cpu.cpp)
 list(TRANSFORM VITOX_CORE_VITA3K_SOURCES PREPEND "${VITA3K}/" OUTPUT_VARIABLE _vitox_core_abs)
-list(APPEND _vitox_core_abs "${CMAKE_BINARY_DIR}/vitox-patched/load_self.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/thread.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/sync_primitives.cpp")
-list(APPEND VITOX_CORE_VITA3K_SOURCES "vita3k/kernel/src/load_self.cpp(shimmed:dump->std::filesystem)" "vita3k/kernel/src/thread.cpp(shimmed:stack fill 0)")
+list(APPEND _vitox_core_abs "${CMAKE_BINARY_DIR}/vitox-patched/load_self.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/thread.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/sync_primitives.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/vx_dynarmic_cpu.cpp")
+list(APPEND VITOX_CORE_VITA3K_SOURCES "vita3k/cpu/src/dynarmic_cpu.cpp(shimmed:fast imports)" "vita3k/kernel/src/load_self.cpp(shimmed:dump->std::filesystem)" "vita3k/kernel/src/thread.cpp(shimmed:stack fill 0)")
 string(REPLACE ";" " " _vitox_src_str "${VITOX_CORE_VITA3K_SOURCES}")
 string(REPLACE ";" "; " _vitox_exc_str "${VITOX_CORE_EXCLUDED}")
 file(WRITE "${CMAKE_BINARY_DIR}/vitox-core/vitox_core_sources.h.tmp"
@@ -716,6 +733,7 @@ vitox_substitute(vita3k/io/src/device.cpp m8c_device.cpp
 [=[#include <io/device.h>
 #ifdef VITOX_UWP
 #include <vitox_firmware_root.h> // Vitox M8C.3
+#include <vitox_game_root.h> // Vitox 0.5.0.65
 #endif
 ]=]
 [=[    return fs_utils::construct_file_name(base_path, get_device_string(dev, false), path, ext);
@@ -725,6 +743,9 @@ vitox_substitute(vita3k/io/src/device.cpp m8c_device.cpp
     if (const std::filesystem::path *fw = vitox_firmware_root();
         fw && (dev == VitaIoDevice::os0 || dev == VitaIoDevice::vs0 || dev == VitaIoDevice::sa0 || dev == VitaIoDevice::pd0))
         return fs_utils::construct_file_name(fs::path(fw->native()), get_device_string(dev, false), path, ext);
+    // Vitox 0.5.0.65: the running title's app and DLC folders on a USB drive, only while they are set
+    if (std::filesystem::path host; dev == VitaIoDevice::ux0 && vitox_map_game_path(path.generic_string(), host))
+        return fs_utils::construct_file_name(fs::path(host.native()), fs::path(), fs::path(), ext);
 #endif
     return fs_utils::construct_file_name(base_path, get_device_string(dev, false), path, ext);
 }]=])
@@ -810,6 +831,7 @@ list(TRANSFORM VITOX_HOSTIO_VITA3K_SOURCES PREPEND "${VITA3K}/" OUTPUT_VARIABLE 
 add_library(vitox_hostio STATIC ${_hostio_abs}
     "${CMAKE_BINARY_DIR}/vitox-patched/vx_io.cpp" # Vitox 0.2.0.29: io.cpp with the descriptor lock
     "${CMAKE_BINARY_DIR}/vitox-patched/m8c_device.cpp" "${VITOX_M3}/compat/vitox_firmware_root.cpp"
+    "${VITOX_M3}/compat/vitox_game_root.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/config.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/fs_utils.cpp"
     "${VITOX_M3}/compat/vitox_lexical_relative.cpp"
@@ -911,6 +933,7 @@ vitox_substitute(vita3k/modules/module_parent.cpp module_parent.cpp
 #undef VAR_NID
 ]=]
 [=[// Vitox shim: no extern declarations of every module's import_* objects (selected subset only)
+extern int vitox_texdiag_mode; // Vitox 0.5.0.80
 ]=]
 [=[static const ImportFn *resolve_import(uint32_t nid) {
     switch (nid) {
@@ -953,6 +976,8 @@ vitox_substitute(vita3k/modules/module_parent.cpp module_parent.cpp
     vitox_note_import_call(nid, thread_id, fn != nullptr); // Vitox shim: observation only
     vitox_observe_import_args(emuenv, cpu, nid); // Vitox M7B.6: read-only argument logging (diagnostic)
     if (fn) {
+        if (vitox_texdiag_mode != 25) // 0.5.0.80 PERF: the two clock reads only in the mode that uses them
+            return (*fn)(emuenv, cpu, thread_id);
         // Vitox 0.2.0.37 PERF DIAGNOSTIC: wall time each HLE import keeps the calling guest thread (vitox_import_time)
         struct VitoxImportTimer {
             EmuEnvState &e;
@@ -1518,7 +1543,11 @@ vitox_substitute(vita3k/modules/SceAppUtil/SceAppUtil.cpp m8b_SceAppUtil.cpp
 #else]=]
 [=[#ifdef _WIN32
 #include <winsock2.h> // Vitox shim (M8B.1): was <winsock.h> (desktop partition only on WindowsStore)
-#else]=])
+#else]=]
+# 0.5.0.65: the DLC check built the vita-fs path by hand; construct_emulated_path gives the same path, and the USB folder
+# while the title's DLC is on a USB drive
+[=[    const auto drm_content_id_path{ emuenv.vita_fs_path / "ux0" / emuenv.io.device_paths.addcont0 / reinterpret_cast<const char *>(path) };]=]
+[=[    const auto drm_content_id_path{ device::construct_emulated_path(VitaIoDevice::ux0, fs::path(emuenv.io.device_paths.addcont0) / reinterpret_cast<const char *>(path), emuenv.vita_fs_path) };]=])
 vitox_m5a_flags(vitox_hle)
 set_target_properties(vitox_hle PROPERTIES FOLDER vitox)
 target_include_directories(vitox_hle PRIVATE "${VITOX_M3}/compat" "${VITOX_M3}/core-probe" "${VITA3K}/vita3k/modules")
@@ -1585,6 +1614,16 @@ vitox_substitute(vita3k/renderer/src/vulkan/renderer.cpp vk_renderer.cpp
 
     texture_cache.cleanup();
     LOG_INFO("Vitox cleanup step: texture cache | {}", vitox_gpu_mem_text());
+
+    // Vitox 0.6.0.1 (130-790 MB of GPU memory stayed behind after every game session): like the context above, a render
+    // target is owned by a unique_ptr in guest memory; when the session is torn down before the game destroyed its
+    // targets, nobody freed their colour, depth-stencil and mask images.
+    {
+        const size_t vitox_left = vitox_live_render_targets.size();
+        while (!vitox_live_render_targets.empty())
+            delete vitox_live_render_targets.back(); // the destructor takes it off the list
+        LOG_INFO("Vitox cleanup step: {} render targets the game had left | {}", vitox_left, vitox_gpu_mem_text());
+    }
 ]=]
 [=[    mapped_memories.clear();
     buffer_trapping.trapped_buffers.clear();
@@ -1627,6 +1666,11 @@ vitox_substitute(vita3k/renderer/src/vulkan/renderer.cpp vk_renderer.cpp
 #endif
 #include <string>
 std::string vitox_gpu_mem_text(); // Vitox 0.2.0.77 DIAGNOSTIC (vitox_homebrew_launcher.cpp)
+#include <vector>
+namespace renderer::vulkan {
+struct VKRenderTarget;
+extern std::vector<VKRenderTarget *> vitox_live_render_targets; // Vitox 0.6.0.1 (vulkan/creation.cpp)
+} // namespace renderer::vulkan
 extern "C" bool vitox_mask_emulation_off; // Vitox 0.3.3.2 DIAGNOSTIC (texdiag 35, vitox_homebrew_launcher.cpp)
 ]=]
 [=[#else
@@ -1893,7 +1937,7 @@ extern int vitox_texdiag_mode; // Vitox 0.3.3.9 DIAGNOSTIC (texdiag 48)
 [=[    const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
 ]=]
 [=[#ifdef VITOX_UWP
-    const std::string shader_file_name = fmt::format("vk{}vx169-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash)); // Vitox M9A.10 (0.0.24.169)
+    const std::string shader_file_name = fmt::format("vk{}vx169{}-{}.spv", shader::CURRENT_VERSION, state.features.support_scaled_attribute_formats ? "" : "ns", hex_string(shader_hash)); // Vitox M9A.10 (0.0.24.169); 0.5.0.42: own cache without scaled vertex formats
 #else
     const std::string shader_file_name = fmt::format("vk{}-{}.spv", shader::CURRENT_VERSION, hex_string(shader_hash));
 #endif
@@ -1982,7 +2026,7 @@ extern int vitox_texdiag_mode; // Vitox 0.3.3.9 DIAGNOSTIC (texdiag 48)
 # (0.0.24.170: the diagnostic pairs of an M9A.10 block were removed here; the pairs below are older fixes)
 [=[    const std::string shader_version = fmt::format("vk{}", shader::CURRENT_VERSION);]=]
 [=[#ifdef VITOX_UWP
-    const std::string shader_version = fmt::format("vk{}vx169", shader::CURRENT_VERSION); // Vitox M9A.10: bump with Vita3K-side shader changes (0.0.24.164: exact uniform copy)
+    const std::string shader_version = fmt::format("vk{}vx169{}", shader::CURRENT_VERSION, state.features.support_scaled_attribute_formats ? "" : "ns"); // Vitox M9A.10: bump with Vita3K-side shader changes (0.0.24.164: exact uniform copy); 0.5.0.42: "ns" = SPIR-V for devices without scaled vertex formats (One X SM 5.1)
 #else
     const std::string shader_version = fmt::format("vk{}", shader::CURRENT_VERSION);
 #endif]=]
@@ -3236,6 +3280,170 @@ extern int vitox_texdiag_mode; // Vitox 0.3.2.9 DIAGNOSTIC (texdiag 34)
 [=[    if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock) {]=]
 [=[    if (!maskupdate && state.features.use_mask_bit && render_target->has_macroblock_sync && !ignore_macroblock && ::vitox_texdiag_mode != 34) { // Vitox 0.3.2.9 DIAGNOSTIC]=])
 vitox_substitute(vita3k/renderer/src/vulkan/scene.cpp m7b6_vk_scene.cpp # upstream-sync (late 2026): rewritten - macrotile replay, fan expansion (upstream's, enabled for Dozen), M9A.8 realign, descriptor fix; perf/diagnostic patches dropped; vertex range copy is upstream's (min_index)
+# 0.6.0.4 (Catherine: black blocks around the highlight of its question boxes): a fragment program that reads the colour it blends with
+# sees every earlier primitive on a Vita, also those of the same draw. D3D12 has no such order inside a draw, so an overlapping
+# quad blended with the picture from before the draw. 2D triangle lists are cut where a quad overlaps an earlier one.
+[=[static void framebuffer_fetch_barrier(VKContext &context) {
+]=]
+[=[// Vitox 0.6.0.4: the first index of each part after the first; empty = nothing overlaps (or not a flat 2D triangle list)
+static std::vector<uint32_t> vitox_overlap_cuts(const SceGxmVertexProgram &vp, const VKContext &context, SceGxmIndexFormat format, const void *indices, size_t count, MemState &mem) {
+    std::vector<uint32_t> cuts;
+    if (count < 12 || count > 1536 || count % 3 || vp.streams.empty() || !context.record.vertex_streams[0].data)
+        return cuts;
+    const SceGxmVertexAttribute *pos = nullptr;
+    for (const auto &a : vp.attributes)
+        if (a.streamIndex == 0 && a.offset == 0 && a.format == SCE_GXM_ATTRIBUTE_FORMAT_F32 && a.componentCount >= 2)
+            pos = &a;
+    const uint32_t stride = vp.streams[0].stride;
+    if (!pos || stride < 4u * std::min<uint32_t>(pos->componentCount, 3))
+        return cuts;
+    const uint8_t *data = context.record.vertex_streams[0].data.get(mem);
+    const auto index = [&](size_t i) { return format == SCE_GXM_INDEX_FORMAT_U16 ? uint32_t{ static_cast<const uint16_t *>(indices)[i] } : static_cast<const uint32_t *>(indices)[i]; };
+    struct Box {
+        float x0, y0, x1, y1;
+        uint32_t first;
+    };
+    std::vector<Box> boxes;
+    float z0 = 0;
+    for (size_t i = 0; i < count; i += 3) {
+        Box b{ FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, static_cast<uint32_t>(i) };
+        for (size_t k = 0; k < 3; ++k) {
+            float v[3] = {};
+            memcpy(v, data + static_cast<size_t>(index(i + k)) * stride, pos->componentCount >= 3 ? 12 : 8);
+            if (i + k == 0)
+                z0 = v[2];
+            if (v[2] != z0 || !std::isfinite(v[0]) || !std::isfinite(v[1]))
+                return {}; // not flat: 3D geometry keeps its single draw
+            b.x0 = std::min(b.x0, v[0]), b.x1 = std::max(b.x1, v[0]);
+            b.y0 = std::min(b.y0, v[1]), b.y1 = std::max(b.y1, v[1]);
+        }
+        int shared = 0; // the second triangle of a quad does not overlap the first
+        for (size_t k = 0; i && k < 3; ++k)
+            for (size_t m = 0; m < 3; ++m)
+                shared += index(i + k) == index(i - 3 + m);
+        if (shared >= 2 && !boxes.empty() && boxes.back().first + 3 == i) {
+            Box &q = boxes.back();
+            q.x0 = std::min(q.x0, b.x0), q.x1 = std::max(q.x1, b.x1), q.y0 = std::min(q.y0, b.y0), q.y1 = std::max(q.y1, b.y1);
+        } else {
+            boxes.push_back(b);
+        }
+    }
+    size_t part = 0;
+    for (size_t n = 1; n < boxes.size() && cuts.size() < 63; ++n) {
+        const Box &b = boxes[n];
+        const float ex = (b.x1 - b.x0) * 1e-3f, ey = (b.y1 - b.y0) * 1e-3f; // quads that only touch do not count
+        for (size_t m = part; m < n; ++m) {
+            if (boxes[m].x0 < b.x1 - ex && b.x0 + ex < boxes[m].x1 && boxes[m].y0 < b.y1 - ey && b.y0 + ey < boxes[m].y1) {
+                cuts.push_back(b.first);
+                part = n;
+                break;
+            }
+        }
+    }
+    return cuts;
+}
+
+static void framebuffer_fetch_barrier(VKContext &context) {
+]=]
+[=[    // bind the vertex streams
+    if (!draw_fits || !bind_vertex_streams(]=]
+[=[    std::vector<uint32_t> vitox_cuts;
+    if (uses_framebuffer_fetch && !masked_fetch && context.state.features.direct_fragcolor && !context.state.features.enable_memory_mapping && !context.record.skip_color_output
+        && type == SCE_GXM_PRIMITIVE_TRIANGLES && !is_fan && instance_count == 1 && base_vertex == 0 && !(::vitox_texdiag_mode >= 60 && ::vitox_texdiag_mode % 10 == 7)) // texdiag 67/77 = off
+        vitox_cuts = vitox_overlap_cuts(*context.record.vertex_program.get(mem), context, format, indices_ptr, count, mem);
+
+    // bind the vertex streams
+    if (!draw_fits || !bind_vertex_streams(]=]
+[=[    } else {
+        context.render_cmd.drawIndexed(count, instance_count, 0, base_vertex, 0);
+    }
+]=]
+[=[    } else if (!vitox_cuts.empty()) { // Vitox 0.6.0.4: each part reads what the parts before it have drawn
+        static std::atomic<uint64_t> vitox_split_draws{ 0 }, vitox_split_parts{ 0 };
+        const uint64_t vitox_d = ++vitox_split_draws, vitox_p = vitox_split_parts += vitox_cuts.size() + 1;
+        if (vitox_d == 1 || vitox_d % 20000 == 0)
+            LOG_INFO("Vitox colour-reading 2D draws cut at overlaps: {} draws -> {} parts (frame {})", vitox_d, vitox_p, context.state.frame_timestamp);
+        vitox_cuts.push_back(static_cast<uint32_t>(count));
+        uint32_t vitox_first = 0;
+        for (const uint32_t vitox_end : vitox_cuts) {
+            if (vitox_first)
+                framebuffer_fetch_barrier(context);
+            context.render_cmd.drawIndexed(vitox_end - vitox_first, 1, vitox_first, base_vertex, 0);
+            vitox_first = vitox_end;
+        }
+    } else {
+        context.render_cmd.drawIndexed(count, instance_count, 0, base_vertex, 0);
+    }
+]=]
+[=[    const bool ordered_fetch = masked_fetch && !context.state.support_rasterized_order_access;
+]=]
+[=[    const bool ordered_fetch = masked_fetch && !context.state.support_rasterized_order_access;
+    if (::vitox_scene_diag_frames.load(std::memory_order_relaxed) > 0) { // Vitox 0.6.0.3 DIAGNOSTIC window: blending, programs, first vertices
+        const auto &vitox_b = reinterpret_cast<const VKFragmentProgram *>(gxm_fragment_program.renderer_data.get())->blending;
+        const auto &vitox_vp = *context.record.vertex_program.get(mem);
+        LOG_INFO("Vitox scenediag: PROG scene {} fp 0x{:08X} size {} native {} reads colour {} maskupdate {} | blend {} rgb {}*{} {} | a {}*{} {} | write {} | vp 0x{:08X} | prim {:X} count {} textures {} | skip colour {}",
+            context.scene_timestamp, gxm_fragment_program.program.address(), fragment_program_gxp.size, fragment_program_gxp.is_native_color(), fragment_program_gxp.is_frag_color_used(), maskupdate,
+            vitox_b.blendEnable, vk::to_string(vitox_b.srcColorBlendFactor), vk::to_string(vitox_b.dstColorBlendFactor), vk::to_string(vitox_b.colorBlendOp),
+            vk::to_string(vitox_b.srcAlphaBlendFactor), vk::to_string(vitox_b.dstAlphaBlendFactor), vk::to_string(vitox_b.alphaBlendOp), vk::to_string(vitox_b.colorWriteMask),
+            vitox_vp.program.address(), static_cast<uint32_t>(type), count, gxm_fragment_program.renderer_data->texture_count, context.record.skip_color_output);
+        const uint8_t *vitox_v = context.record.vertex_streams[0].data ? context.record.vertex_streams[0].data.get(mem) : nullptr;
+        const uint32_t vitox_stride = vitox_vp.streams.empty() ? 0 : vitox_vp.streams[0].stride;
+        for (uint32_t vitox_i = 0; vitox_v && vitox_stride && vitox_stride <= 64 && vitox_i < std::min<uint32_t>(count, 48); vitox_i++) {
+            const uint32_t vitox_n = format == SCE_GXM_INDEX_FORMAT_U16 ? static_cast<const uint16_t *>(indices_ptr)[vitox_i] : static_cast<const uint32_t *>(indices_ptr)[vitox_i];
+            const uint8_t *vitox_p = vitox_v + static_cast<size_t>(vitox_n) * vitox_stride;
+            LOG_INFO("Vitox scenediag: VTX {} #{} {:n}", vitox_i, vitox_n, spdlog::to_hex(vitox_p, vitox_p + vitox_stride, 64));
+        }
+        static std::unordered_map<uint32_t, bool> vitox_gxp_seen;
+        for (const Ptr<const SceGxmProgram> vitox_prog : { Ptr<const SceGxmProgram>(gxm_fragment_program.program.address()), Ptr<const SceGxmProgram>(vitox_vp.program.address()) }) {
+            const uint8_t *vitox_g = reinterpret_cast<const uint8_t *>(vitox_prog.get(mem));
+            const uint32_t vitox_size = vitox_prog.get(mem)->size;
+            if (vitox_size > 16384 || !vitox_gxp_seen.emplace(vitox_prog.address(), true).second)
+                continue;
+            for (uint32_t vitox_o = 0; vitox_o < vitox_size; vitox_o += 256)
+                LOG_INFO("Vitox scenediag: GXP 0x{:08X} +{} {:n}", vitox_prog.address(), vitox_o, spdlog::to_hex(vitox_g + vitox_o, vitox_g + std::min(vitox_size, vitox_o + 256), 256));
+        }
+    }
+]=]
+[=[static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index, uint32_t base_index = 0) {]=]
+[=[} // namespace renderer::vulkan
+#include <nmmintrin.h>
+extern unsigned vitox_frame_no; // vitox_external_present_vk.cpp
+extern int vitox_texdiag_mode;
+// 0.5.0.86 DIAGNOSTIC (texdiag >= 60): how much of the copied vertex data is the same range again
+static void vitox_vertex_stats(const void *p, uint32_t size) {
+    static std::unordered_map<uint64_t, std::pair<unsigned, uint64_t>> seen; // range -> frame, hash
+    static uint64_t bytes, same_frame, prev_same, prev_changed, copies, dup_copies;
+    static unsigned last_log = 0;
+    const uint64_t key = reinterpret_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ull ^ size;
+    auto &e = seen[key];
+    bytes += size;
+    copies++;
+    if (e.first == vitox_frame_no) {
+        same_frame += size;
+        dup_copies++;
+    } else {
+        uint64_t h = size;
+        for (uint32_t i = 0; i + 8 <= size; i += 8)
+            h = _mm_crc32_u64(h, *reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(p) + i));
+        (e.second == h ? prev_same : prev_changed) += size;
+        e = { vitox_frame_no, h };
+    }
+    if (vitox_frame_no >= last_log + 300) {
+        const double f = vitox_frame_no - last_log;
+        LOG_INFO("Vitox vertex stats per frame: {:.0f} copies {:.2f} MB | again in the frame {:.0f} copies {:.2f} MB | same as before {:.2f} MB | new or changed {:.2f} MB", copies / f,
+            bytes / f / 1e6, dup_copies / f, same_frame / f / 1e6, prev_same / f / 1e6, prev_changed / f / 1e6);
+        bytes = same_frame = prev_same = prev_changed = copies = dup_copies = 0;
+        last_log = vitox_frame_no;
+        if (seen.size() > 100000)
+            seen.clear();
+    }
+}
+namespace renderer::vulkan {
+static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t instance_count, uint32_t max_index, uint32_t base_index = 0) {]=]
+[=[                    if (context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, stream_size, stream, false)) {]=]
+[=[                    if (::vitox_texdiag_mode >= 60 && ::vitox_texdiag_mode % 10 == 6)
+                        ::vitox_vertex_stats(stream, stream_size);
+                    if (context.vertex_stream_ring_buffer.allocate(context.prerender_cmd, stream_size, stream, false)) {]=]
 [=[static void framebuffer_fetch_barrier(VKContext &context) {
     const vk::MemoryBarrier barrier{]=]
 [=[static void framebuffer_fetch_barrier(VKContext &context) {
@@ -3395,6 +3603,7 @@ void set_uniform_buffer(]=]
 [=[#include <spdlog/fmt/bin_to_hex.h>
 extern int vitox_texdiag_mode; // Vitox 0.2.0.12 (m9a6_texture_cache.cpp)
 #include <atomic>
+extern std::atomic<int> vitox_scene_diag_frames; // Vitox DIAGNOSTIC window (m6c_transfer.cpp)
 std::atomic<uint64_t> vitox_tex_generation{ 0 }; // Vitox 0.2.0.49: texture images created (m9a6_vk_texture.cpp)
 ]=]
 [=[    bool need_vert_descr = (vertex_textures_count != context.last_vert_texture_count);
@@ -3654,6 +3863,21 @@ static std::map<int, int> vitox_np_delivered;
 ]=])
 set_property(SOURCE "${CMAKE_BINARY_DIR}/vitox-patched/vx_SceNpManager.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${VITA3K}/vita3k/modules/SceNpManager")
 vitox_substitute(vita3k/renderer/src/vulkan/surface_cache.cpp m6c_surface_cache.cpp
+# 0.6.0.2: the R8 stencil copies belong to one game session. As a function static they outlived the device: 2 allocations stayed
+# behind per session, and a later session whose surface had the same address and size would have used a dead device's image.
+[=[void VKSurfaceCache::cleanup() {
+]=]
+[=[struct VitoxStencilR8 {
+    std::unique_ptr<vkutil::Image> img;
+    std::unique_ptr<vkutil::Buffer> buf;
+    uint32_t w = 0, h = 0;
+    uint64_t scene = ~0ull;
+};
+static std::map<const DepthStencilSurfaceCacheInfo *, VitoxStencilR8> vitox_r8; // Vitox 0.6.0.2: emptied by cleanup()
+
+void VKSurfaceCache::cleanup() {
+    vitox_r8.clear();
+]=]
 [=[    if (is_same_image || (start_sourced_line != 0) || (start_x != 0) || (info.width != width) || (info.height != height) || (info.format != base_format)) {
 ]=]
 [=[    if (is_same_image || (start_sourced_line != 0) || (start_x != 0) || (info.width != width) || (info.height != height) || (info.format != base_format)) {
@@ -4098,20 +4322,20 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
         // Vitox M9A.10 (0.0.24.134): a GXM U8 texture over a stencil surface means stencil/255. The upstream stencil view is
         // an integer (S8) view read by a float sampler: undefined on D3D12 (dzn: X32_TYPELESS_G8X24_UINT). Gravity Rush's
         // tone-map pass branches on it (u_txMainStencil). Copy the stencil plane into an R8_UNORM image once per scene instead.
-        struct VitoxStencilR8 {
-            std::unique_ptr<vkutil::Image> img;
-            std::unique_ptr<vkutil::Buffer> buf;
-            uint32_t w = 0, h = 0;
-            uint64_t scene = ~0ull;
-        };
-        static std::map<const DepthStencilSurfaceCacheInfo *, VitoxStencilR8> vitox_r8;
         VitoxStencilR8 &r8 = vitox_r8[found_info];
         const uint32_t sw = std::min<uint32_t>(width, cached_info.texture.width - delta_col_samples * state.res_multiplier);
         const uint32_t sh = std::min<uint32_t>(height, cached_info.texture.height - delta_row_samples * state.res_multiplier);
         if (!r8.img || r8.w != sw || r8.h != sh) {
+            if (r8.img) { // 0.6.0.2: frames in flight may still read the previous pair
+                state.frame().destroy_queue.add_image(*r8.img);
+                state.frame().destroy_queue.add_buffer(*r8.buf);
+            }
             r8.img = std::make_unique<vkutil::Image>(sw, sh, vk::Format::eR8Unorm);
             r8.img->init_image(vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst);
-            r8.buf = std::make_unique<vkutil::Buffer>(static_cast<vk::DeviceSize>(sw) * sh);
+            // 0.5.0.61: rows padded to D3D12's 256-byte copy pitch. With an unaligned pitch (sw bytes) Dozen splits both copies
+            // into one CopyTextureRegion per row on devices without UnrestrictedBufferTextureCopyPitch (Xbox One X): ~1000 copies
+            // per scene took ~70% of the render thread in Gravity Rush.
+            r8.buf = std::make_unique<vkutil::Buffer>(static_cast<vk::DeviceSize>(align(sw, 256u)) * sh);
             r8.buf->init_buffer(vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc);
             r8.w = sw;
             r8.h = sh;
@@ -4130,7 +4354,7 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
             cached_info.texture.transition_to(cmd, vkutil::ImageLayout::TransferSrc, vkutil::ds_subresource_range);
             vk::ImageSubresourceLayers st = vkutil::color_subresource_layer;
             st.aspectMask = vk::ImageAspectFlagBits::eStencil;
-            const vk::BufferImageCopy to_buf{ .bufferOffset = 0, .bufferRowLength = sw, .bufferImageHeight = sh, .imageSubresource = st,
+            const vk::BufferImageCopy to_buf{ .bufferOffset = 0, .bufferRowLength = align(sw, 256u), .bufferImageHeight = sh, .imageSubresource = st,
                 .imageOffset = { static_cast<int32_t>(delta_col_samples * state.res_multiplier), static_cast<int32_t>(delta_row_samples * state.res_multiplier), 0 },
                 .imageExtent = { sw, sh, 1 } };
             cmd.copyImageToBuffer(cached_info.texture.image, vk::ImageLayout::eTransferSrcOptimal, r8.buf->buffer, to_buf);
@@ -4139,7 +4363,7 @@ vk::ImageView VKSurfaceCache::sourcing_color_surface_for_presentation(Ptr<const 
             const vk::MemoryBarrier mb{ .srcAccessMask = vk::AccessFlagBits::eTransferWrite, .dstAccessMask = vk::AccessFlagBits::eTransferRead };
             cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, mb, {}, {});
             r8.img->transition_to_discard(cmd, vkutil::ImageLayout::TransferDst);
-            const vk::BufferImageCopy to_img{ .bufferOffset = 0, .bufferRowLength = sw, .bufferImageHeight = sh, .imageSubresource = vkutil::color_subresource_layer,
+            const vk::BufferImageCopy to_img{ .bufferOffset = 0, .bufferRowLength = align(sw, 256u), .bufferImageHeight = sh, .imageSubresource = vkutil::color_subresource_layer,
                 .imageOffset = { 0, 0, 0 }, .imageExtent = { sw, sh, 1 } };
             cmd.copyBufferToImage(r8.buf->buffer, r8.img->image, vk::ImageLayout::eTransferDstOptimal, to_img);
             r8.img->transition_to(cmd, vkutil::ImageLayout::SampledImage);
@@ -4305,6 +4529,29 @@ vitox_substitute(vita3k/renderer/src/vulkan/creation.cpp m9a10_vk_creation.cpp
     fprintf(stderr, "[vitox-align] device minStorageBufferOffsetAlignment=%u minUniformBufferOffsetAlignment=%u -> rings use 256%c",
         storage_alignment, uniform_alignment, 10);
 ]=]
+# 0.6.0.1: every live render target is on a list, so that VKState::cleanup can free those the game never destroyed
+[=[VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params)
+]=]
+[=[std::vector<VKRenderTarget *> vitox_live_render_targets; // Vitox 0.6.0.1: render thread only (cleanup: after it has ended)
+
+VKRenderTarget::VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params)
+]=]
+[=[        buffer_info.commandPool = state.frames[i].prerender_pool;
+        pre_cmd_buffers[i] = state.device.allocateCommandBuffers(buffer_info);
+    }
+}
+
+VKRenderTarget::~VKRenderTarget() {
+]=]
+[=[        buffer_info.commandPool = state.frames[i].prerender_pool;
+        pre_cmd_buffers[i] = state.device.allocateCommandBuffers(buffer_info);
+    }
+    vitox_live_render_targets.push_back(this); // Vitox 0.6.0.1
+}
+
+VKRenderTarget::~VKRenderTarget() {
+    std::erase(vitox_live_render_targets, this); // Vitox 0.6.0.1
+]=]
 [=[    , vertex_stream_ring_buffer(vk::BufferUsageFlagBits::eVertexBuffer, MiB(/*128*/ 64))]=]
 [=[    , vertex_stream_ring_buffer(vk::BufferUsageFlagBits::eVertexBuffer, MiB(128)) // Vitox M9A.10: was 64]=]
 [=[    , vertex_uniform_stream_ring_buffer(vk::BufferUsageFlagBits::eStorageBuffer, MiB(/*256*/ 64))
@@ -4354,6 +4601,24 @@ vitox_substitute(vita3k/renderer/src/shaders.cpp vx_shaders.cpp
 }
 ]=])
 vitox_substitute(vita3k/renderer/src/batch.cpp vx_batch.cpp
+[=[        process_batch(state, features, mem, config, *cmd_list);
+        batches_processed++;]=]
+[=[        const long long vitox_tl = vitox_tl_now(); // 0.5.0.86 DIAGNOSTIC timeline
+        process_batch(state, features, mem, config, *cmd_list);
+        vitox_tl_add("render-list", vitox_tl, 0, 0, 0);
+        batches_processed++;]=]
+[=[        state.render_frame(display, gxm, mem);
+        state.swap_window();
+        state.async_flip_requested]=]
+[=[        const long long vitox_tl = vitox_tl_now(); // 0.5.0.86 DIAGNOSTIC timeline
+        state.render_frame(display, gxm, mem);
+        state.swap_window();
+        vitox_tl_add("render-present", vitox_tl, 0, 0, 0);
+        state.async_flip_requested]=]
+[=[void complete_command(State &state, CommandHelper &helper, const int code) {]=]
+[=[extern "C" long long vitox_tl_now();
+extern "C" void vitox_tl_add(const char *what, long long t0, unsigned a, unsigned b, unsigned min_us);
+void complete_command(State &state, CommandHelper &helper, const int code) {]=]
 [=[static void process_batch(renderer::State &state, const FeatureState &features, MemState &mem, Config &config, CommandList &command_list) {
 ]=]
 [=[} // namespace renderer
@@ -4439,7 +4704,30 @@ static size_t process_batches_until_display(]=]
         vulkan::vitox_macrotile_end(command_list.context);
 }
 
-static size_t process_batches_until_display(]=])
+static size_t process_batches_until_display(]=]
+[=[void start_render_thread(State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
+    state.render_abort = false;
+    state.render_thread = std::make_unique<std::thread>(render_loop, ]=]
+[=[// Vitox 0.5.0.13: name the failing Vulkan call before the process ends (+ D3D12 DRED dump on Xbox One SM 5.1 runs)
+extern "C" void vitox_cmd_thread_release(); // 0.5.0.82 PERF
+static void render_loop_logged(renderer::State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
+    try {
+        render_loop(state, display, gxm, mem, config);
+        vitox_cmd_thread_release();
+    } catch (const std::exception &e) {
+        LOG_CRITICAL("render thread exception: {}", e.what());
+#ifdef _WIN32
+        if (HMODULE dzn = GetModuleHandleW(L"vulkan_dzn.dll"))
+            if (auto dump = reinterpret_cast<void (*)(void)>(GetProcAddress(dzn, "vitox_dzn_dump_dred")))
+                dump();
+#endif
+        throw;
+    }
+}
+
+void start_render_thread(State &state, DisplayState &display, GxmState &gxm, MemState &mem, Config &config) {
+    state.render_abort = false;
+    state.render_thread = std::make_unique<std::thread>(render_loop_logged, ]=])
 add_library(vitox_m6b_renderer STATIC EXCLUDE_FROM_ALL ${_m6b_rend_abs} "${CMAKE_BINARY_DIR}/vitox-patched/vx_batch.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vx_shaders.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_creation.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/vkonly_renderer.cpp"
@@ -4448,6 +4736,7 @@ add_library(vitox_m6b_renderer STATIC EXCLUDE_FROM_ALL ${_m6b_rend_abs} "${CMAKE
     "${CMAKE_BINARY_DIR}/vitox-patched/m6c_yuv.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/m6c_surface_cache.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/m6c_transfer.cpp" "${VITOX_M3}/compat/vitox_swscale_disabled.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/m6c_screen_renderer.cpp" "${VITOX_M3}/compat/vitox_external_present_vk.cpp"
+    "${VITOX_M3}/compat/vitox_cmd_thread.cpp" # 0.5.0.82 PERF
     "${CMAKE_BINARY_DIR}/vitox-patched/vk_renderer.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/pipeline_cache.cpp"
     "${VITA3K}/vita3k/vkutil/src/objects.cpp" "${VITA3K}/vita3k/vkutil/src/vkutil.cpp"
     "${VITOX_M3}/compat/vitox_vk_entry.cpp" "${CMAKE_BINARY_DIR}/vitox-patched/m9a6_vk_texture.cpp"
@@ -5115,7 +5404,109 @@ vitox_substitute(vita3k/display/src/display.cpp m7a_display.cpp
 # context back to the context's programs, so (memory mapping off) the uniform_buffer commands were laid out with the
 # precomputed program's offsets/sizes and the draw read garbage uniforms (Gravity Rush: flickering stretched geometry).
 # The program re-set now comes first; with memory mapping on the order does not matter, so upstream behaviour is kept.
+# 0.5.0.85 PERF: renderer commands that do not fit the game's ring come from a free list instead of the heap (about 20 000
+# per frame, allocated by the game's thread and freed by the render thread); the index scan uses SSE4.1.
 vitox_substitute(vita3k/modules/SceGxm/SceGxm.cpp m9a10_SceGxm.cpp
+[=[struct SceGxmContext {]=]
+[=[#include <mutex>
+#include <smmintrin.h>
+namespace {
+// Vitox 0.5.0.85: free list of renderer commands. Each thread has a list it takes from and a list it gives back to; whole
+// batches move between threads under the lock. The memory is kept for the next session.
+constexpr unsigned VITOX_CMD_BATCH = 512;
+union VitoxCmdNode {
+    struct {
+        VitoxCmdNode *next;       // in the batch
+        VitoxCmdNode *next_batch; // first node of a batch: the next batch
+    } link;
+    alignas(renderer::Command) unsigned char storage[sizeof(renderer::Command)];
+};
+std::mutex vitox_cmd_m;
+VitoxCmdNode *vitox_cmd_batches = nullptr;
+constinit thread_local VitoxCmdNode *vitox_cmd_take = nullptr;
+constinit thread_local VitoxCmdNode *vitox_cmd_give = nullptr;
+constinit thread_local unsigned vitox_cmd_given = 0;
+
+renderer::Command *vitox_cmd_alloc() {
+    VitoxCmdNode *n = vitox_cmd_take;
+    if (!n) {
+        {
+            const std::lock_guard<std::mutex> lock(vitox_cmd_m);
+            n = vitox_cmd_batches;
+            if (n)
+                vitox_cmd_batches = n->link.next_batch;
+        }
+        if (!n) {
+            n = new VitoxCmdNode[VITOX_CMD_BATCH];
+            for (unsigned i = 0; i < VITOX_CMD_BATCH; i++)
+                n[i].link.next = i + 1 < VITOX_CMD_BATCH ? &n[i + 1] : nullptr;
+        }
+    }
+    vitox_cmd_take = n->link.next;
+    return new (n->storage) renderer::Command;
+}
+
+void vitox_cmd_free(renderer::Command *cmd) {
+    VitoxCmdNode *n = reinterpret_cast<VitoxCmdNode *>(cmd);
+    n->link.next = vitox_cmd_give;
+    vitox_cmd_give = n;
+    if (++vitox_cmd_given < VITOX_CMD_BATCH)
+        return;
+    vitox_cmd_give = nullptr;
+    vitox_cmd_given = 0;
+    const std::lock_guard<std::mutex> lock(vitox_cmd_m);
+    n->link.next_batch = vitox_cmd_batches;
+    vitox_cmd_batches = n;
+}
+
+// the highest index of a draw (0 indices: 0)
+size_t vitox_max_index(const uint16_t *p, size_t n) {
+    size_t i = 0;
+    uint16_t m = 0;
+    if (n >= 16) {
+        __m128i a = _mm_setzero_si128(), b = a;
+        for (; i + 16 <= n; i += 16) {
+            a = _mm_max_epu16(a, _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i)));
+            b = _mm_max_epu16(b, _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i + 8)));
+        }
+        // the minimum of the inverted values is the inverted maximum
+        a = _mm_xor_si128(_mm_max_epu16(a, b), _mm_set1_epi16(-1));
+        m = static_cast<uint16_t>(~_mm_extract_epi16(_mm_minpos_epu16(a), 0));
+    }
+    for (; i < n; i++)
+        m = p[i] > m ? p[i] : m;
+    return m;
+}
+size_t vitox_max_index(const uint32_t *p, size_t n) {
+    uint32_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        m = p[i] > m ? p[i] : m;
+    return m;
+}
+} // namespace
+
+struct SceGxmContext {]=]
+[=[                new_command = new renderer::Command;
+]=]
+[=[                new_command = vitox_cmd_alloc(); // Vitox 0.5.0.85
+]=]
+[=[                delete cmd;
+]=]
+[=[                vitox_cmd_free(cmd); // Vitox 0.5.0.85
+]=]
+[=[static_assert(sizeof(SceGxmContext) + 4 <= 2048);
+]=]
+[=[static_assert(sizeof(SceGxmContext) + 4 <= 2048);
+
+// Vitox 0.5.0.85: calls on an immediate context never call back into the game (fast imports, vitox_import_dispatch.cpp)
+bool vitox_gxm_context_immediate(const MemState &mem, uint32_t address) {
+    return address && Ptr<const SceGxmContext>(address).get(mem)->state.type == SCE_GXM_CONTEXT_TYPE_IMMEDIATE;
+}
+]=]
+[=[*std::max_element(&data[0], &data[indexCount]);]=]
+[=[vitox_max_index(data, indexCount); // Vitox 0.5.0.85]=]
+[=[*std::max_element(&data[0], &data[draw->vertex_count]);]=]
+[=[vitox_max_index(data, draw->vertex_count); // Vitox 0.5.0.85]=]
 [=[        if (old_sync != new_sync) {
             if (renderer::wishlist(new_sync, display_callback->new_sync_timestamp) == renderer::SyncWaitResult::Shutdown) {
                 return;
@@ -5275,11 +5666,20 @@ target_link_libraries(vitox_m8a_launcher PRIVATE vitox_m7a_gxm vitox_m6b_rendere
 # Vita3K's REAL installer TUs unchanged (pup.cpp, exfat.cpp, libfat16) + the M5A-prepared sce_utils.cpp (U3 lexical
 # substitution). The ONLY change for WindowsStore: <openssl/evp.h> resolves to compat/openssl-shim (8 EVP functions over
 # BCrypt, compat/vitox_evp_bcrypt.cpp). That shim directory is on this target's include path only.
+# 0.6.0.5: libfat16 read a long file name's characters one past the end of the entry (index checked after the read).
+# With the entry at the end of a heap page this was an access violation: seen on the One X during the firmware install.
+vitox_substitute(external/libfat16/src/fat16.cpp fat16.cpp
+[=[while (extended_entries[j].name_part_1[i] != 0 && i < 5) {]=]
+[=[while (i < 5 && extended_entries[j].name_part_1[i] != 0) { // Vitox: bounds first]=]
+[=[while (extended_entries[j].name_part_2[i] != 0 && i < 6) {]=]
+[=[while (i < 6 && extended_entries[j].name_part_2[i] != 0) { // Vitox: bounds first]=]
+[=[while (extended_entries[j].name_part_3[i] != 0 && i < 2) {]=]
+[=[while (i < 2 && extended_entries[j].name_part_3[i] != 0) { // Vitox: bounds first]=])
 add_library(vitox_m8c_firmware STATIC EXCLUDE_FROM_ALL
     "${VITA3K}/vita3k/packages/src/pup.cpp"
     "${CMAKE_BINARY_DIR}/vitox-patched/sce_utils.cpp"
     "${VITA3K}/vita3k/packages/src/exfat.cpp"
-    "${VITA3K}/external/libfat16/src/fat16.cpp"
+    "${CMAKE_BINARY_DIR}/vitox-patched/fat16.cpp"
     "${VITOX_M3}/compat/vitox_evp_bcrypt.cpp" # (vitox_lexical_relative.cpp: already in vitox_hostio)
     "${VITOX_M3}/core-probe/vitox_firmware_stage.cpp"
     "${VITOX_M3}/core-probe/vitox_pgf_lle_probe.cpp") # M8C.2 (user-approved): staged real LLE PGF precheck

@@ -3,6 +3,7 @@
 // frame with shaders/overlay.hlsl, which adds every animated part (slide, dim, glows, particles, focus pulse).
 // 0.0.28.0: four variants side by side, w each: statistics overlay OFF (normal | confirm), ON (normal | confirm); two
 // action cards: Statistics Overlay (ON/OFF, toggles at once) and Return to Launcher (A, then A again to confirm).
+#include "wic_file.h"
 #include "common.h"
 #include "ui_theme.h" // 0.3.0.11: Konami-code orange theme
 
@@ -48,7 +49,7 @@ com_ptr<ID2D1Bitmap> load_icon(ID2D1RenderTarget *rt, IWICImagingFactory *wic, c
     com_ptr<IWICBitmapDecoder> dec;
     com_ptr<IWICBitmapFrameDecode> frame;
     com_ptr<IWICFormatConverter> conv;
-    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, dec.put())) || FAILED(dec->GetFrame(0, frame.put()))
+    if (FAILED(vitox::wic_open_file(wic, path, dec.put())) || FAILED(dec->GetFrame(0, frame.put()))
         || FAILED(wic->CreateFormatConverter(conv.put()))
         || FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeMedianCut)))
         return bmp;
@@ -268,7 +269,7 @@ bool overlay_render_panel(uint32_t w, uint32_t h, float k, std::vector<uint8_t> 
         const float lx = item.x0 + 110 * k;
         text(rt.get(), dw.get(), L"Return to Launcher", L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 31 * k, D2D1::RectF(lx, item.y0 + 22 * k, item.x1 - 20 * k, item.y0 + 66 * k),
             white.get());
-        text(rt.get(), dw.get(), confirm ? L"Press A again to close the game" : L"Close the game and go back to your library", L"Segoe UI",
+        text(rt.get(), dw.get(), confirm ? (ds4_hints ? L"Press Cross again to close the game" : L"Press A again to close the game") : L"Close the game and go back to your library", L"Segoe UI",
             DWRITE_FONT_WEIGHT_NORMAL, 20 * k, D2D1::RectF(lx, item.y0 + 70 * k, item.x1 - 20 * k, item.y0 + 100 * k), confirm ? warn.get() : lav.get());
         if (confirm)
             text(rt.get(), dw.get(), L"Progress that was not saved in the game will be lost.", L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 19 * k,

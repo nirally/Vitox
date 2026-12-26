@@ -58,7 +58,14 @@ struct VitoxLaunchConfig {
     // instead of app0:eboot.bin, and the main thread gets exec_args ('\n'-separated) as its argument block
     char exec_self[64];
     char exec_args[256];
+    // 0.5.0.65 app_root=usb (set by the library UI only): the game's own folder on a USB drive, <drive>\Vitox\games\<TITLE_ID>.
+    // It is played in place: nothing is copied into ux0:app, app0: resolves to this folder (compat/vitox_game_root.h)
+    wchar_t app_dir[260];
 };
+
+// 0.5.0.65: games on USB drives. Each root is a drive's Vitox folder (e.g. E:\Vitox) with games\<TITLE_ID> and
+// dlc\<addcont id>\<content>. The library scan and the DLC lookup of a launch read this list; the host refreshes it.
+extern "C" void vitox_launcher_set_usb_roots(const wchar_t *const *roots, unsigned count);
 
 // 0.0.25.0: one launchable app found by the same discovery the launcher uses (param.sfo parsed generically, eboot.bin
 // present, TITLE_ID valid), in either root. Strings are UTF-8 / wide paths.
@@ -66,7 +73,7 @@ struct VitoxAppInfo {
     char title_id[16];
     char title[128];
     char folder[128];
-    char app_root[16]; // homebrew | app-staging
+    char app_root[16]; // homebrew | app-staging | usb (0.5.0.65)
     char app_ver[16];
     char category[8];  // param.sfo CATEGORY (gd = game, ...)
     wchar_t dir[260];  // <dev_root>\<app_root>\<folder>
@@ -137,6 +144,7 @@ extern "C" void vitox_launcher_set_resolution_multiplier(float multiplier);
 extern "C" void vitox_launcher_set_frame_rate_60(int on);
 // 0.3.2.4 option 3 (experimental): copy rendered surfaces back to guest memory after each scene (vitox-games.txt gpu_readback=on)
 extern "C" void vitox_launcher_set_gpu_readback(int on);
+extern "C" void vitox_launcher_log_thread_stacks(const char *why); // 0.5.0.99: every thread's call stack into the log (quit watchdog)
 extern "C" float vitox_launcher_resolution_multiplier();
 // 0.0.28.3: launcher Settings > Shader Compilation (both default on, applied at the next game start).
 // async: Vita3K's async-pipeline-compilation. A library session uses this value alone; a direct (harness) run also honours

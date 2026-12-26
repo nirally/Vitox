@@ -6,6 +6,7 @@
 #include "vitox_homebrew_launcher.h"
 
 #include "vitox_import_dispatch.h"
+#include "../compat/vitox_timeline.h" // 0.5.0.86 DIAGNOSTIC timeline
 
 #include <config/state.h>
 #include <cpu/disasm/functions.h> // 0.0.24.63: standalone disassembler (diagnostic)
@@ -27,6 +28,7 @@ extern "C" bool vitox_mask_emulation_off = false; // 0.3.3.2 DIAGNOSTIC: texdiag
 #include <vitox_host_input.h>
 #include <vitox_host_text.h> // M8F.2B
 #include <vitox_firmware_root.h> // M8C.3
+#include <vitox_game_root.h>
 #include <vitox_fself.h>         // M8C.3
 #include <vitox_self_check.h>    // M9A.2C
 #include <vitox_license_check.h> // M9A.3A
@@ -84,6 +86,7 @@ void set_rear_touchscreen(TouchState &state, bool is_back);
 extern std::atomic<int> g_vitox_fps60_request; // 0.2.0.46 (defined with vitox_launcher_set_frame_rate_60)
 extern bool vitox_fps60_mode;
 extern "C" void vitox_host_live_press(uint32_t bits, int hold_ms); // 0.3.0.7 DIAGNOSTIC (VitoxM2 host_input.cpp)
+extern "C" void vitox_host_live_stick(uint32_t bits, int hold_ms, float lx, float ly, float rx, float ry); // 0.5.0.80 DIAGNOSTIC (same file)
 #include <cmath>
 #include <unordered_map>
 #include <chrono>
@@ -105,17 +108,12 @@ extern std::string vitox_surfdump_path; // 0.2.0.55 DIAGNOSTIC, same file
 
 std::string vitox_sha256_hex(const void *data, size_t size); // compat/vitox_sha256.cpp
 
+// 0.5.0.89 DIAGNOSTIC: set by the translator shim (dynarmic-build/CMakeLists.txt)
+extern void (*vitox_jit_block_hook)(const void *entry, size_t size, unsigned long long location, unsigned end_pc);
+extern bool vitox_jit_no_mxcsr_fix; // texdiag 68/78: translate as before 0.5.0.85 (with fast imports off)
+
 namespace {
 
-// 0.0.24.57 (M9A.6 DIAGNOSTIC, read-only): guest import calls per NID (lock-free open addressing), so the 30 s thread
-// dump can show which imports a stalled game keeps calling (Vita3K warns only once per stub)
-struct ImportCount {
-    std::atomic<uint32_t> nid{ 0 };
-    std::atomic<uint64_t> calls{ 0 };
-};
-constexpr size_t k_import_slots = 4096;
-ImportCount g_import_counts[k_import_slots];
-uint64_t g_import_seen[k_import_slots]; // UI thread only: counts at the previous dump
 // 0.0.24.59: true while this NID has logged fewer than 40 result lines
 std::mutex g_import_note_m;
 std::unordered_map<uint32_t, unsigned> g_import_notes;
@@ -244,20 +242,6 @@ struct Ds4Feed {
         }
     }
 };
-
-void count_import(uint32_t nid) {
-    if (!nid)
-        return;
-    for (size_t i = (nid * 2654435761u) % k_import_slots, n = 0; n < k_import_slots; i = (i + 1) % k_import_slots, ++n) {
-        uint32_t cur = g_import_counts[i].nid.load(std::memory_order_relaxed);
-        if (cur == 0 && g_import_counts[i].nid.compare_exchange_strong(cur, nid))
-            cur = nid;
-        if (cur == nid) {
-            g_import_counts[i].calls.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-    }
-}
 
 // Every EXPORT in vita3k/modules (generated at configure time by core-build/CMakeLists.txt, M8A): used only to CLASSIFY
 // an import outside the selected dispatcher (implemented in Vita3K / Vita3K stub / absent). Nothing here is callable.
@@ -404,15 +388,115 @@ static void vitox_remove_guest_threads(KernelState &kernel) {
     }
 }
 
-// 0.2.0.60 PERF DIAGNOSTIC (texdiag 25 only): instruction-pointer samples of the busiest thread. A sampler thread
-// suspends that thread every ~2 ms and records where it is: an address inside this executable (as an RVA, symbolized
-// on the PC), or elsewhere (JIT code, system DLLs) together with the first return address into this executable found
-// on its stack. Reported with each "vitox perf threads" line.
-static std::atomic<DWORD> vitox_prof_tid{ 0 };
+// 0.5.0.77 PERF DIAGNOSTIC (texdiag 61): wall-clock samples of the busiest threads with their real call chains
+// (RtlVirtualUnwind; the stack scan of 0.2.0.60 blamed stale return addresses). Per thread: the function each sample was
+// in, and every function on its call chain once ("incl"). Functions are module!RVA of their start, symbolized on the PC.
+struct VxProfThread {
+    DWORD tid = 0;
+    std::string name;
+    uint32_t samples = 0;
+    std::map<uint64_t, uint32_t> self, incl, leaf; // function start (leaf: 16-byte bucket) -> samples
+    std::map<std::pair<uint64_t, uint64_t>, uint32_t> edge; // caller, callee -> samples
+    std::map<uint64_t, uint32_t> rip; // 0.5.0.89: exact addresses, for generated code
+};
+// 0.5.0.89 DIAGNOSTIC: the translated blocks (dynarmic-build/CMakeLists.txt), so samples in generated code can be put down to
+// guest code
+struct VxJitBlock {
+    uint64_t entry, location;
+    uint32_t size, end_pc;
+};
+static std::mutex vitox_jit_m;
+static std::vector<VxJitBlock> vitox_jit_blocks;
+static MemState *vitox_jit_mem = nullptr;
+static void vitox_jit_note(const void *entry, size_t size, unsigned long long location, unsigned end_pc) {
+    const std::lock_guard<std::mutex> lock(vitox_jit_m);
+    vitox_jit_blocks.push_back({ reinterpret_cast<uint64_t>(entry), location, static_cast<uint32_t>(size), end_pc });
+}
+static void vitox_jit_report(const VxProfThread &t) {
+    std::map<uint64_t, VxJitBlock> at; // entry -> the block that is there now
+    {
+        const std::lock_guard<std::mutex> lock(vitox_jit_m);
+        for (const VxJitBlock &b : vitox_jit_blocks) {
+            auto it = at.lower_bound(b.entry);
+            while (it != at.end() && it->first < b.entry + b.size)
+                it = at.erase(it);
+            at[b.entry] = b;
+        }
+    }
+    struct Use {
+        uint32_t n = 0;
+        std::map<uint32_t, uint32_t> off;
+    };
+    std::map<uint64_t, Use> use;
+    uint32_t in_blocks = 0;
+    std::map<uint64_t, uint32_t> other;
+    for (const auto &[a, n] : t.rip) {
+        auto it = at.upper_bound(a);
+        if (it != at.begin() && a < std::prev(it)->first + std::prev(it)->second.size) {
+            const uint64_t e = std::prev(it)->first;
+            use[e].n += n;
+            use[e].off[static_cast<uint32_t>(a - e)] += n;
+            in_blocks += n;
+        } else {
+            HMODULE mod = nullptr;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a), &mod) || !mod)
+                other[a & 0xFFFF] += n;
+        }
+    }
+    std::vector<std::pair<uint32_t, uint64_t>> v;
+    for (const auto &[e, u] : use)
+        v.emplace_back(u.n, e);
+    std::sort(v.begin(), v.end(), std::greater<>());
+    std::string o;
+    std::vector<std::pair<uint32_t, uint64_t>> ov;
+    for (const auto &[a, n] : other)
+        ov.emplace_back(n, a);
+    std::sort(ov.begin(), ov.end(), std::greater<>());
+    for (size_t i = 0; i < ov.size() && i < 40; i++)
+        o += fmt::format(" {:x}={}", ov[i].second, ov[i].first);
+    LOG_INFO("Vitox jit '{}' samples {} in {} blocks {} | dispatcher{}", t.name, t.samples, use.size(), in_blocks, o);
+    for (size_t i = 0; i < v.size() && i < 60; i++) {
+        const VxJitBlock &b = at[v[i].second];
+        std::string h, x, g;
+        for (const auto &[off, n] : use[v[i].second].off)
+            h += fmt::format(" {:x}={}", off, n);
+        for (uint32_t k = 0; k < b.size && k < 1600; k++)
+            x += fmt::format("{:02x}", reinterpret_cast<const uint8_t *>(b.entry)[k]);
+        const uint32_t pc = static_cast<uint32_t>(b.location);
+        for (uint32_t a = pc; a < b.end_pc && a < pc + 512 && vitox_jit_mem; a++)
+            g += fmt::format("{:02x}", *Ptr<uint8_t>(a).get(*vitox_jit_mem));
+        LOG_INFO("Vitox jitblock '{}' n={} pc={:x} end={:x} loc={:x} size={} entry={:x} guest={} x64={} hist={}", t.name, v[i].first, pc, b.end_pc, b.location, b.size, b.entry, g, x, h);
+    }
+}
 static std::mutex vitox_prof_m;
-static std::map<uint32_t, uint32_t> vitox_prof_exe, vitox_prof_caller; // RVA -> samples
-static std::map<uint64_t, uint32_t> vitox_prof_other; // allocation base -> samples
-static uint32_t vitox_prof_total = 0;
+static std::vector<VxProfThread> vitox_prof_threads;
+static bool vitox_prof_walk(HANDLE h, BOOL(WINAPI *get_ctx)(HANDLE, LPCONTEXT), uint64_t *pc, uint64_t *fn, unsigned &n) {
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    n = 0;
+    __try {
+        if (!get_ctx(h, &c))
+            return false;
+        while (n < 40 && c.Rip) {
+            DWORD64 base = 0;
+            const PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip - (n ? 1 : 0), &base, nullptr);
+            pc[n] = c.Rip;
+            fn[n++] = f ? base + f->BeginAddress : 0;
+            if (f) {
+                PVOID hd = nullptr;
+                DWORD64 ef = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &hd, &ef, nullptr);
+            } else if (n == 1) { // a leaf function: the return address is on top of the stack
+                c.Rip = *reinterpret_cast<const DWORD64 *>(c.Rsp);
+                c.Rsp += 8;
+            } else {
+                break;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n != 0;
+}
 static void vitox_prof_thread() {
     using OpenThr = HANDLE(WINAPI *)(DWORD, BOOL, DWORD);
     using ThrFn = DWORD(WINAPI *)(HANDLE);
@@ -424,100 +508,160 @@ static void vitox_prof_thread() {
     const GetCtx get_ctx = k32 ? reinterpret_cast<GetCtx>(GetProcAddress(k32, "GetThreadContext")) : nullptr;
     if (!open_thr || !suspend || !resume || !get_ctx)
         return;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
-    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
-    const uintptr_t size = nt->OptionalHeader.SizeOfImage;
-    DWORD cur = 0;
-    HANDLE h = nullptr;
+    std::map<DWORD, HANDLE> handles;
     for (;;) {
         Sleep(2);
-        const DWORD tid = vitox_prof_tid.load(std::memory_order_relaxed);
-        if (tid != cur) {
-            if (h)
-                CloseHandle(h);
-            h = tid ? open_thr(0x0002 | 0x0008 | 0x0040 /*SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION*/, FALSE, tid) : nullptr;
-            cur = tid;
+        std::vector<DWORD> tids;
+        {
+            const std::lock_guard<std::mutex> lock(vitox_prof_m);
+            for (const auto &t : vitox_prof_threads)
+                tids.push_back(t.tid);
         }
-        if (!h || tid == GetCurrentThreadId())
-            continue;
-        if (suspend(h) == static_cast<DWORD>(-1))
-            continue;
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL;
-        uintptr_t rip = 0, caller = 0;
-        if (get_ctx(h, &ctx)) {
-            rip = ctx.Rip;
-            if (rip - base >= size) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                const uintptr_t sp = ctx.Rsp;
-                if (VirtualQuery(reinterpret_cast<LPCVOID>(sp), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
-                    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-                    for (uintptr_t a = sp; a + 8 <= end && a < sp + 4096; a += 8) {
-                        const uintptr_t v = *reinterpret_cast<const uintptr_t *>(a);
-                        if (v - base - 0x1000 < size - 0x1000) {
-                            caller = v;
-                            break;
-                        }
-                    }
+        for (const DWORD tid : tids) {
+            HANDLE &h = handles[tid];
+            if (!h)
+                h = open_thr(0x0002 | 0x0008 | 0x0040 /*SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION*/, FALSE, tid);
+            if (!h || tid == GetCurrentThreadId() || suspend(h) == static_cast<DWORD>(-1))
+                continue;
+            uint64_t pc[40], fn[40]; // no allocation while the thread is suspended: it may hold the heap lock
+            unsigned n = 0;
+            const bool ok = vitox_prof_walk(h, get_ctx, pc, fn, n);
+            resume(h);
+            if (!ok)
+                continue;
+            const std::lock_guard<std::mutex> lock(vitox_prof_m);
+            for (auto &t : vitox_prof_threads) {
+                if (t.tid != tid)
+                    continue;
+                ++t.samples;
+                ++t.leaf[pc[0] & ~uint64_t{ 0xF }];
+                ++t.rip[pc[0]];
+                ++t.self[fn[0] ? fn[0] : pc[0] & ~uint64_t{ 0xFFF }];
+                for (unsigned i = 0; i < n; i++) {
+                    const uint64_t k = fn[i] ? fn[i] : pc[i] & ~uint64_t{ 0xFFF };
+                    bool seen = false;
+                    for (unsigned j = 0; j < i && !seen; j++)
+                        seen = (fn[j] ? fn[j] : pc[j] & ~uint64_t{ 0xFFF }) == k;
+                    if (!seen)
+                        ++t.incl[k];
+                    if (i)
+                        ++t.edge[{ k, fn[i - 1] ? fn[i - 1] : pc[i - 1] & ~uint64_t{ 0xFFF } }];
                 }
             }
         }
-        resume(h);
-        if (!rip)
-            continue;
-        const std::lock_guard<std::mutex> lock(vitox_prof_m);
-        vitox_prof_total++;
-        if (rip - base < size) {
-            vitox_prof_exe[static_cast<uint32_t>(rip - base)]++;
-        } else {
-            vitox_prof_other[static_cast<uint64_t>(rip) & ~uint64_t{ 0xF }]++; // 0.3.3.16: exact address (16-byte bucket), resolved to module+RVA in the report
-            if (caller)
-                vitox_prof_caller[static_cast<uint32_t>(caller - base)]++;
-        }
     }
 }
-static std::string vitox_prof_report(DWORD busiest) {
+static std::string vitox_prof_name(uint64_t a) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a), &mod) || !mod)
+        return "JIT!0"; // the address of generated code says nothing; all of it together does
+    if (mod == GetModuleHandleW(nullptr))
+        return fmt::format("!{:X}", a - reinterpret_cast<uint64_t>(mod));
+    static std::map<HMODULE, std::string> names;
+    std::string &nm = names[mod];
+    if (nm.empty()) {
+        wchar_t path[MAX_PATH] = L"?";
+        GetModuleFileNameW(mod, path, MAX_PATH);
+        for (const wchar_t *c = wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path; *c && *c != L'.'; c++)
+            nm += static_cast<char>(*c);
+    }
+    return fmt::format("{}!{:X}", nm, a - reinterpret_cast<uint64_t>(mod));
+}
+// every 6th status interval (30 s) the samples are written out; the threads are picked anew from this interval's use
+// 0.5.0.86 DIAGNOSTIC (texdiag >= 60): every 30 s, 130 ms of the timeline (vitox_cmd_thread.h) into the log
+static void vitox_tl_tick(const std::map<DWORD, std::string> &names) {
+    static unsigned ticks = 0;
+    if (++ticks % 6 != 3)
+        return;
+    std::thread([names] {
+        vitox_tl_count.store(0);
+        LARGE_INTEGER q0, qf;
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        const unsigned n = std::min(vitox_tl_count.exchange(VITOX_TL_MAX), VITOX_TL_MAX);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // events being written
+        std::vector<VitoxTlEvent> v(vitox_tl_events, vitox_tl_events + n);
+        std::sort(v.begin(), v.end(), [](const VitoxTlEvent &a, const VitoxTlEvent &b) { return a.t0 < b.t0; });
+        std::string line;
+        for (const VitoxTlEvent &e : v) {
+            const auto it = names.find(e.tid);
+            line += fmt::format(" {}:{}|{}|{}|{}|{:x}|{:x}", e.tid, it != names.end() ? it->second.substr(0, 12) : "", (e.t0 - q0.QuadPart) * 1000000 / qf.QuadPart, (e.t1 - e.t0) * 1000000 / qf.QuadPart, e.what, e.a, e.b);
+            if (line.size() > 1500) {
+                LOG_INFO("Vitox tl{}", line);
+                line.clear();
+            }
+        }
+        LOG_INFO("Vitox tl{} end n={}", line, n);
+    }).detach();
+}
+
+static void vitox_prof_tick(const std::vector<std::pair<double, DWORD>> &use, const std::map<DWORD, std::string> &names) {
     static bool started = false;
+    static unsigned ticks = 0;
     if (!started) {
         started = true;
         std::thread(vitox_prof_thread).detach();
     }
-    vitox_prof_tid = busiest;
-    const std::lock_guard<std::mutex> lock(vitox_prof_m);
-    const auto top = [](const auto &m, size_t n) {
-        std::vector<std::pair<uint32_t, uint64_t>> v;
-        for (const auto &e : m)
-            v.emplace_back(e.second, static_cast<uint64_t>(e.first));
-        std::sort(v.begin(), v.end(), std::greater<>());
-        std::string r;
-        for (size_t i = 0; i < v.size() && i < n; i++)
-            r += fmt::format(" {:X}={}", v[i].second, v[i].first);
-        return r;
-    };
-    std::string other;
-    { // 0.3.3.16: top foreign addresses as module!RVA (e.g. vulkan_dzn.dll, symbolized on the PC)
-        std::vector<std::pair<uint32_t, uint64_t>> v;
-        for (const auto &e : vitox_prof_other)
-            v.emplace_back(e.second, e.first);
-        std::sort(v.begin(), v.end(), std::greater<>());
-        for (size_t i = 0; i < v.size() && i < 25; i++) {
-            HMODULE mod = nullptr;
-            wchar_t path[MAX_PATH] = L"?";
-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(v[i].second), &mod))
-                GetModuleFileNameW(mod, path, MAX_PATH);
-            const wchar_t *name = wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path;
-            char nb[96];
-            WideCharToMultiByte(CP_UTF8, 0, name, -1, nb, sizeof(nb), nullptr, nullptr);
-            other += fmt::format(" {}!{:X}={}", nb, mod ? v[i].second - reinterpret_cast<uint64_t>(mod) : v[i].second, v[i].first);
+    if (++ticks % 6 == 0 || vitox_prof_threads.empty()) {
+        std::vector<VxProfThread> done, next;
+        std::vector<std::pair<double, DWORD>> pick; // 0.5.0.89: the game's own threads first
+        const auto named = [&](DWORD tid, std::initializer_list<const char *> keys) {
+            const auto it = names.find(tid);
+            for (const char *k : keys)
+                if (it != names.end() && it->second.find(k) != std::string::npos)
+                    return true;
+            return false;
+        };
+        for (const auto &u : use)
+            if (named(u.second, { "RenderScene", "DrawThread", "PCS", "GRAVITEANIM" }))
+                pick.push_back(u);
+        for (const auto &u : use)
+            if (pick.size() < 4 && std::find(pick.begin(), pick.end(), u) == pick.end())
+                pick.push_back(u);
+        for (size_t i = 0; i < pick.size() && i < 5; i++) {
+            const auto &use = pick;
+            VxProfThread t;
+            t.tid = use[i].second;
+            const auto it = names.find(t.tid);
+            t.name = it != names.end() ? it->second : "";
+            next.push_back(std::move(t));
+        }
+        {
+            const std::lock_guard<std::mutex> lock(vitox_prof_m);
+            done.swap(vitox_prof_threads);
+            vitox_prof_threads = std::move(next);
+        }
+        for (const VxProfThread &t : done) {
+            if (vitox_jit_block_hook)
+                vitox_jit_report(t);
+            for (int k = 0; k < 4; k++) {
+                std::map<std::string, uint32_t> m; // generated code collapses into one entry
+                if (k == 3)
+                    for (const auto &e : t.edge)
+                        m[vitox_prof_name(e.first.first) + ">" + vitox_prof_name(e.first.second)] += e.second;
+                else
+                    for (const auto &e : k == 0 ? t.self : k == 1 ? t.incl : t.leaf)
+                        m[vitox_prof_name(e.first)] += e.second;
+                std::vector<std::pair<uint32_t, std::string>> v;
+                for (const auto &e : m)
+                    v.emplace_back(e.second, e.first);
+                std::sort(v.begin(), v.end(), std::greater<>());
+                std::string line;
+                const auto flush = [&] {
+                    LOG_INFO("Vitox prof2 {} tid {} '{}' samples {}{}", k == 0 ? "self" : k == 1 ? "incl" : k == 2 ? "leaf" : "edge", t.tid, t.name, t.samples, line);
+                    line.clear();
+                };
+                for (size_t i = 0; i < v.size() && i < (k == 3 ? 500 : 160) && v[i].first * (k == 3 ? 2000 : 1000) >= t.samples; i++) {
+                    line += fmt::format(" {}={}", v[i].second, v[i].first);
+                    if (line.size() > 1500)
+                        flush();
+                }
+                if (!line.empty())
+                    flush();
+            }
         }
     }
-    std::string r = fmt::format("samples {} | exe:{} | other:{} | caller:{}", vitox_prof_total, top(vitox_prof_exe, 60), other, top(vitox_prof_caller, 40));
-    vitox_prof_exe.clear();
-    vitox_prof_other.clear();
-    vitox_prof_caller.clear();
-    vitox_prof_total = 0;
-    return r;
 }
 
 // 0.2.0.34 PERF DIAGNOSTIC: per-thread CPU use of this process over the last status interval (top threads), from
@@ -578,8 +722,7 @@ static std::string vitox_thread_cpu_report() {
     for (const auto &u : use)
         total += u.first;
     r = fmt::format("total {:.0f}% of one core |", total);
-    if (vitox_texdiag_mode == 25 && !use.empty()) // 0.2.0.60 PERF DIAGNOSTIC: where the busiest thread of this interval is
-        LOG_INFO("Vitox prof tid {}: {}", use[0].second, vitox_prof_report(use[0].second));
+    std::map<DWORD, std::string> prof_names;
     for (size_t i = 0; i < use.size() && i < 8; i++) {
         std::string name;
         if (get_desc && open_thr) {
@@ -594,10 +737,78 @@ static std::string vitox_thread_cpu_report() {
             }
         }
         r += fmt::format(" {}{}{}={:.0f}%", use[i].second, name.empty() ? "" : ":", name, use[i].first);
+        prof_names[use[i].second] = name;
     }
+    if (vitox_texdiag_mode >= 60)
+        vitox_tl_tick(prof_names);
+    if (vitox_texdiag_mode >= 60 && (vitox_texdiag_mode % 10 == 1 || vitox_texdiag_mode % 10 == 3))
+        vitox_prof_tick(use, prof_names);
     return r;
 }
 
+// 0.5.0.99: where every thread of this process is, for a shutdown that hangs (called once by the app's quit watchdog)
+static std::string vitox_all_thread_stacks() {
+    using NtQsi = LONG(WINAPI *)(ULONG, PVOID, ULONG, PULONG);
+    using OpenThr = HANDLE(WINAPI *)(DWORD, BOOL, DWORD);
+    using ThrFn = DWORD(WINAPI *)(HANDLE);
+    using GetCtx = BOOL(WINAPI *)(HANDLE, LPCONTEXT);
+    using GetDesc = HRESULT(WINAPI *)(HANDLE, PWSTR *);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    const NtQsi qsi = reinterpret_cast<NtQsi>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    const OpenThr open_thr = k32 ? reinterpret_cast<OpenThr>(GetProcAddress(k32, "OpenThread")) : nullptr;
+    const ThrFn suspend = k32 ? reinterpret_cast<ThrFn>(GetProcAddress(k32, "SuspendThread")) : nullptr;
+    const ThrFn resume = k32 ? reinterpret_cast<ThrFn>(GetProcAddress(k32, "ResumeThread")) : nullptr;
+    const GetCtx get_ctx = k32 ? reinterpret_cast<GetCtx>(GetProcAddress(k32, "GetThreadContext")) : nullptr;
+    const GetDesc get_desc = k32 ? reinterpret_cast<GetDesc>(GetProcAddress(k32, "GetThreadDescription")) : nullptr;
+    if (!qsi || !open_thr || !suspend || !resume || !get_ctx)
+        return "not available";
+    std::vector<uint8_t> buf(1u << 20);
+    ULONG need = 0;
+    LONG st;
+    while ((st = qsi(5, buf.data(), static_cast<ULONG>(buf.size()), &need)) == static_cast<LONG>(0xC0000004))
+        buf.resize(std::max<size_t>(buf.size() * 2, need + 65536));
+    if (st < 0)
+        return "query failed";
+    // the layouts of vitox_thread_cpu_report: process entry 256 bytes (count at 4, pid at 80), thread entry 80 bytes (tid at 48)
+    std::vector<DWORD> tids;
+    for (size_t off = 0;;) {
+        const uint8_t *pr = buf.data() + off;
+        if (static_cast<DWORD>(*reinterpret_cast<const uintptr_t *>(pr + 80)) == GetCurrentProcessId())
+            for (ULONG i = 0, n = *reinterpret_cast<const ULONG *>(pr + 4); i < n; i++)
+                tids.push_back(static_cast<DWORD>(*reinterpret_cast<const uintptr_t *>(pr + 256 + i * 80 + 48)));
+        const ULONG next = *reinterpret_cast<const ULONG *>(pr);
+        if (!next || !tids.empty())
+            break;
+        off += next;
+    }
+    for (const DWORD tid : tids) {
+        if (tid == GetCurrentThreadId())
+            continue;
+        const HANDLE h = open_thr(0x0002 | 0x0008 | 0x0040, FALSE, tid);
+        if (!h)
+            continue;
+        uint64_t pc[40], fn[40]; // no allocation while the thread is suspended: it may hold the heap lock
+        unsigned n = 0;
+        bool ok = false;
+        if (suspend(h) != static_cast<DWORD>(-1)) {
+            ok = vitox_prof_walk(h, get_ctx, pc, fn, n);
+            resume(h);
+        }
+        std::string line;
+        PWSTR d = nullptr;
+        if (get_desc && SUCCEEDED(get_desc(h, &d)) && d) {
+            for (const wchar_t *c = d; *c && line.size() < 40; c++)
+                line += static_cast<char>(*c < 128 ? *c : '?');
+            LocalFree(d);
+        }
+        CloseHandle(h);
+        line += "' |";
+        for (unsigned i = 0; ok && i < n; i++)
+            line += " " + vitox_prof_name(pc[i]);
+        LOG_INFO("Vitox stack {} '{}", tid, line);
+    }
+    return fmt::format("{} threads", tids.size());
+}
 volatile long *dzn_pso_failures() {
     HMODULE dzn = GetModuleHandleW(L"vulkan_dzn.dll");
     return dzn ? reinterpret_cast<volatile long *>(GetProcAddress(dzn, "vitox_dzn_pso_failures")) : nullptr;
@@ -609,6 +820,11 @@ struct Candidate {
     uintmax_t eboot_size = 0;
     std::string reject; // empty = valid
 };
+
+// 0.5.0.65: a param.sfo value used as one folder name below a fixed root
+bool addcont_name_ok(const std::string &n) {
+    return !n.empty() && n.size() <= 32 && std::all_of(n.begin(), n.end(), [](char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-'; });
+}
 
 Candidate inspect(const sfs::path &dir, bool hash = true) {
     Candidate c;
@@ -802,6 +1018,12 @@ std::atomic<const VitoxHostText *> g_host_text{ nullptr };
 
 } // namespace
 
+extern "C" void vitox_launcher_log_thread_stacks(const char *why) {
+    LOG_INFO("Vitox stacks: {}", why);
+    const std::string r = vitox_all_thread_stacks();
+    LOG_INFO("Vitox stacks end: {}", r);
+}
+
 void vitox_set_host_text(const VitoxHostText *host) { g_host_text = host; }
 const VitoxHostText *vitox_host_text() { return g_host_text.load(); }
 
@@ -946,11 +1168,29 @@ extern "C" VitoxLaunchConfig vitox_launcher_read_config(const wchar_t *dev_root)
     return cfg;
 }
 
+// 0.5.0.65: the USB drives' Vitox folders (vitox_launcher_set_usb_roots)
+static std::mutex g_usb_m;
+static std::vector<sfs::path> g_usb_roots;
+static std::vector<sfs::path> usb_roots() {
+    std::lock_guard<std::mutex> lock(g_usb_m);
+    return g_usb_roots;
+}
+extern "C" void vitox_launcher_set_usb_roots(const wchar_t *const *roots, unsigned count) {
+    std::vector<sfs::path> v;
+    for (unsigned i = 0; i < count; ++i)
+        v.emplace_back(roots[i]);
+    std::lock_guard<std::mutex> lock(g_usb_m);
+    g_usb_roots = std::move(v);
+}
+
 extern "C" unsigned vitox_launcher_discover(const wchar_t *dev_root, VitoxAppInfo *out, unsigned max) {
     std::vector<VitoxAppInfo> apps;
-    for (const char *root_name : { "homebrew", "app-staging" }) {
-        const bool staging = strcmp(root_name, "app-staging") == 0;
-        const sfs::path root = sfs::path(dev_root) / root_name;
+    std::vector<std::pair<const char *, sfs::path>> roots{ { "homebrew", sfs::path(dev_root) / "homebrew" }, { "app-staging", sfs::path(dev_root) / "app-staging" } };
+    for (const sfs::path &u : usb_roots())
+        roots.emplace_back("usb", u / "games");
+    for (const auto &[root_name, root] : roots) {
+        const bool usb = strcmp(root_name, "usb") == 0;
+        const bool staging = usb || strcmp(root_name, "app-staging") == 0;
         std::error_code ec;
         for (auto it = sfs::directory_iterator(root, ec); !ec && it != sfs::directory_iterator(); it.increment(ec)) {
             std::error_code e2;
@@ -958,6 +1198,9 @@ extern "C" unsigned vitox_launcher_discover(const wchar_t *dev_root, VitoxAppInf
                 continue;
             const Candidate c = inspect(it->path(), false);
             if (!c.reject.empty() || (staging && c.folder != c.title_id))
+                continue;
+            // a game that is on the console and on a drive (or on two drives) is listed once: the console's copy first
+            if (usb && std::any_of(apps.begin(), apps.end(), [&](const VitoxAppInfo &x) { return strcmp(x.app_root, "homebrew") != 0 && c.title_id == x.title_id; }))
                 continue;
             VitoxAppInfo a{};
             strncpy_s(a.title_id, c.title_id.c_str(), _TRUNCATE);
@@ -989,6 +1232,8 @@ extern "C" VitoxLaunchConfig vitox_launcher_config_for(const wchar_t *dev_root, 
     vitox_read_config_lines(cfg, sfs::path(dev_root) / "homebrew" / "vitox-profiles.txt", app->title_id);
     strncpy_s(cfg.app, app->folder, _TRUNCATE);
     strncpy_s(cfg.app_root, app->app_root, _TRUNCATE);
+    if (strcmp(app->app_root, "usb") == 0)
+        wcsncpy_s(cfg.app_dir, app->dir, _TRUNCATE);
     cfg.headless = false;
     cfg.no_timeout = true;
     // 0.0.27.1: a library launch no longer depends on hand-written profile keys to start at all
@@ -1036,7 +1281,9 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     install_log_bridge();
     // M9A.2A: app_root=app-staging discovers apps in <dev_root>\app-staging (commercial-app staging); homebrew default
     const sfs::path cfg_root = sfs::path(dev_root) / "homebrew";
-    const sfs::path root = sfs::path(dev_root) / (config->app_root[0] ? config->app_root : "homebrew");
+    // 0.5.0.65 app_root=usb: the one game folder config->app_dir, played in place
+    const bool usb = strcmp(config->app_root, "usb") == 0 && config->app_dir[0];
+    const sfs::path root = usb ? sfs::path(config->app_dir).parent_path() : sfs::path(dev_root) / (config->app_root[0] ? config->app_root : "homebrew");
     const fs::path ls(local_state), vita_fs = fs::path(dev_root) / "vita-fs";
     const sfs::path s_vita_fs(vita_fs.native());
     out("M8A launcher begin: homebrew root '{}' | config {} (app='{}' presenter={} timeout_s={}{}{}) | vita-fs '{}'", u8(root),
@@ -1051,10 +1298,14 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     // ---- 1. discovery (generic: every direct sub-directory of the root) ----
     // M9A.2C: in app-staging, 'licenses' is the separate license staging folder (never an app, never read here) and an
     // app folder must be named after its param.sfo TITLE_ID (the harness app-push layout)
-    const bool staging = strcmp(config->app_root, "app-staging") == 0;
+    const bool staging = usb || strcmp(config->app_root, "app-staging") == 0;
     std::vector<Candidate> cands;
     std::error_code ec;
-    for (auto it = sfs::directory_iterator(root, ec); !ec && it != sfs::directory_iterator(); it.increment(ec)) {
+    if (usb) { // only the game to run is looked at: the drive's other games are not read
+        cands.push_back(inspect(sfs::path(config->app_dir)));
+        if (cands[0].reject.empty() && cands[0].folder != cands[0].title_id)
+            cands[0].reject = fmt::format("folder name is not its param.sfo TITLE_ID '{}'", cands[0].title_id);
+    } else for (auto it = sfs::directory_iterator(root, ec); !ec && it != sfs::directory_iterator(); it.increment(ec)) {
         std::error_code e2;
         if (!it->is_directory(e2))
             continue;
@@ -1143,8 +1394,9 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
         silence_log();
         return r;
     };
+    const sfs::path guard_root = usb ? sel->dir : root; // what must be unchanged after the run
     if (staging) {
-        staging_before = tree(root);
+        staging_before = tree(guard_root);
         // no symlink/junction anywhere in the selected app (the iterator does not follow them; MSVC reports junctions apart)
         unsigned links = 0;
         std::string first_link;
@@ -1206,6 +1458,30 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     // PFS layer decrypted and its license at ux0:license/<TITLE_ID>/<CONTENT_ID>.rif (upstream copy_license). Its SELFs
     // stay NPDRM-encrypted; Vita3K's loader decrypts them with that license (decrypt_fself), so they are accepted here.
     const sfs::path nonpdrm_rif = s_vita_fs / "ux0" / "license" / title_id / (sel->content_id + ".rif");
+    // 0.6: a game on a USB drive carries its license (<drive>\\Vitox\\license\\<TITLE_ID>), so that the drive also works on
+    // another Xbox or after a fresh install. Found on one side only: copied to the other.
+    if (strcmp(config->app_root, "usb") == 0 && vitox_valid_content_id(sel->content_id) && sel->content_id.compare(7, 9, title_id) == 0) {
+        const sfs::path usb_rif = sel->dir.parent_path().parent_path() / "license" / title_id / (sel->content_id + ".rif");
+        std::error_code e1, e2, e3;
+        const bool here = sfs::is_regular_file(nonpdrm_rif, e1), there = sfs::is_regular_file(usb_rif, e2);
+        if (here != there) {
+            const sfs::path &from = here ? nonpdrm_rif : usb_rif, &to = here ? usb_rif : nonpdrm_rif;
+            const std::string b = read_all(from);
+            bool ok = b.size() == 512 && b.compare(0x10, sel->content_id.size(), sel->content_id) == 0;
+            if (ok) {
+                sfs::create_directories(to.parent_path(), e3);
+                std::ofstream f(to, std::ios::binary | std::ios::trunc);
+                f.write(b.data(), static_cast<std::streamsize>(b.size()));
+                f.close();
+                ok = !f.fail() && read_all(to) == b;
+                if (!ok)
+                    sfs::remove(to, e3);
+            }
+            out("vitox license: {} -> {}: {}", here ? "console" : "USB drive", here ? "USB drive" : "console", ok ? "copied" : "NOT copied");
+        } else {
+            out("vitox license: on the console={} on the USB drive={}", here, there);
+        }
+    }
     const bool nonpdrm_license = staging && !sel->content_id.empty() && sfs::is_regular_file(nonpdrm_rif, ec);
     ec.clear();
     if (staging) {
@@ -1245,7 +1521,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
 
     // ---- 2c. M9A.3A: licensed_load always stops here in this build (prep only: protected SELF execution unsupported) ----
     if (config->licensed_load) {
-        r.staging_unchanged = tree(root) == staging_before;
+        r.staging_unchanged = tree(guard_root) == staging_before;
         out("m9a.3 staging: app-staging tree {} file(s), unchanged after validation -> {}", staging_before.size(), pf(r.staging_unchanged));
         if (!r.licensed_valid)
             return stop("licensed-load validation failed: " + licensed_why);
@@ -1257,24 +1533,92 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     }
 
     // ---- 3. install into ux0:app/<TITLE_ID> (real fs_utils copy; nothing is deleted) ----
-    const sfs::path s_app = s_vita_fs / "ux0" / "app" / title_id;
+    // 0.5.0.65: a USB game is not installed: its folder on the drive is ux0:app/<TITLE_ID> for this session
+    const sfs::path s_app = usb ? sel->dir : s_vita_fs / "ux0" / "app" / title_id;
+    struct GameRootsGuard { // cleared on every way out, after the guest's threads are gone
+        ~GameRootsGuard() { vitox_clear_game_roots(); }
+    } game_roots_guard;
+    vitox_clear_game_roots();
+    if (usb)
+        vitox_add_game_root("app/" + title_id, sel->dir);
     const auto apps_before = names(s_vita_fs / "ux0" / "app"), data_before = names(s_vita_fs / "ux0" / "data");
-    const auto root_before = tree(root);
+    const auto root_before = tree(guard_root);
     const auto src_tree = tree(sel->dir);
     const bool app_preexisting = sfs::exists(s_app, ec);
-    const bool copied = fs_utils::copy_directory_contents(fs::path(sel->dir.native()), fs::path(s_app.native()));
-    const auto dst_tree = tree(s_app);
+    // 0.5.0.29: incremental install. The whole game used to be copied again on every launch (~90 s for a 3 GB game on the
+    // Xbox One X hard drive). A file already at the destination with the same size and write time is kept; a new file
+    // is hard-linked when the volume allows it (instant, no second copy on disk), otherwise copied.
+    unsigned sync_kept = 0, sync_linked = 0, sync_copied = 0;
+    const auto sync_t0 = std::chrono::steady_clock::now();
+    bool copied = true;
+    bool sync_links_ok = true;
+    if (!usb) {
+        std::error_code e;
+        sfs::create_directories(s_app, e);
+        for (auto it = sfs::recursive_directory_iterator(sel->dir, e); !e && it != sfs::recursive_directory_iterator(); it.increment(e)) {
+            std::error_code e2;
+            const sfs::path out_path = s_app / it->path().lexically_relative(sel->dir);
+            if (it->is_directory(e2)) {
+                sfs::create_directories(out_path, e2);
+                continue;
+            }
+            if (!it->is_regular_file(e2))
+                continue;
+            const auto src_size = it->file_size(e2);
+            const auto src_time = it->last_write_time(e2);
+            std::error_code e3;
+            if (sfs::is_regular_file(out_path, e3) && sfs::file_size(out_path, e3) == src_size && !e3 && sfs::last_write_time(out_path, e3) == src_time && !e3) {
+                ++sync_kept;
+                continue;
+            }
+            sfs::create_directories(out_path.parent_path(), e3);
+            e3.clear();
+            if (sync_links_ok) { // an outdated file at the destination is replaced by a link to the staging file
+                std::error_code e4;
+                const sfs::path tmp = out_path.string() + ".vitoxlink";
+                sfs::remove(tmp, e4);
+                e4.clear();
+                sfs::create_hard_link(it->path(), tmp, e4);
+                if (!e4) {
+                    sfs::rename(tmp, out_path, e4); // replaces an existing file atomically
+                    if (!e4) {
+                        ++sync_linked;
+                        continue;
+                    }
+                    sfs::remove(tmp, e4);
+                } else {
+                    sync_links_ok = false; // the volume or the platform refuses links: copy from here on
+                    out("m8a install: hard links unavailable ({}), copying", e4.message());
+                }
+            }
+            std::error_code e5;
+            sfs::copy_file(it->path(), out_path, sfs::copy_options::overwrite_existing, e5);
+            if (e5) {
+                copied = false;
+                out("m8a install: copy '{}' failed: {}", u8(it->path().lexically_relative(sel->dir)), e5.message());
+            } else {
+                ++sync_copied;
+            }
+        }
+        if (e) {
+            copied = false;
+            out("m8a install: walking '{}' failed: {}", u8(sel->dir), e.message());
+        }
+    }
+    out("m8a install sync: kept {} hard-linked {} copied {} in {} ms", sync_kept, sync_linked, sync_copied,
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - sync_t0).count());
+    const auto dst_tree = usb ? src_tree : tree(s_app);
     unsigned missing = 0;
     for (const auto &[rel, size] : src_tree) {
         const auto it = dst_tree.find(rel);
         missing += it == dst_tree.end() || it->second != size;
     }
-    const bool eq_eboot = read_all(sel->dir / "eboot.bin") == read_all(s_app / "eboot.bin");
-    const bool eq_sfo = read_all(sel->dir / "sce_sys" / "param.sfo") == read_all(s_app / "sce_sys" / "param.sfo");
+    const bool eq_eboot = usb || read_all(sel->dir / "eboot.bin") == read_all(s_app / "eboot.bin");
+    const bool eq_sfo = usb || read_all(sel->dir / "sce_sys" / "param.sfo") == read_all(s_app / "sce_sys" / "param.sfo");
     r.installed = copied && missing == 0 && eq_eboot && eq_sfo;
     out("m8a install: '{}' -> '{}' (guest ux0:app/{}, {}) | fs_utils::copy_directory_contents={} | source files {} (missing/size-mismatch at destination {}) "
         "| eboot.bin equal {} | param.sfo equal {} -> {}",
-        u8(sel->dir), u8(s_app), title_id, app_preexisting ? "updated in place" : "new", copied, src_tree.size(), missing, eq_eboot, eq_sfo, pf(r.installed));
+        u8(sel->dir), u8(s_app), title_id, usb ? "played from USB, not copied" : app_preexisting ? "updated in place" : "new", copied, src_tree.size(), missing, eq_eboot, eq_sfo, pf(r.installed));
     cp("m9a4 cp 03 install validation: files {} missing/size-mismatch {} eboot equal {} param.sfo equal {} -> {}", src_tree.size(), missing, eq_eboot, eq_sfo,
         pf(r.installed));
     if (!r.installed) {
@@ -1451,11 +1795,11 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
 
     // ---- 5. kernel + app setup (load_app_impl() equivalent, TITLE_ID from param.sfo) ----
     const auto call_import = [emuenv](CPUState &cpu, uint32_t nid, SceUID thread_id) {
-        count_import(nid); // 0.0.24.57 diagnostic
+        VitoxImportSlot *const slot = vitox_import_slot(nid); // 0.5.0.80 PERF: one lookup instead of three
         const uint32_t a0 = read_reg(cpu, 0), a1 = read_reg(cpu, 1), a2 = read_reg(cpu, 2), a3 = read_reg(cpu, 3);
         // 0.0.24.64 (M9A.6 DIAGNOSTIC, read-only): the game's own TTY output (printf -> sceIoWrite on tty0/1), which upstream
         // logs only at trace level - at most 4000 lines
-        if (const char *wn = import_name(nid); wn && std::string_view(wn) == "sceIoWrite" && emuenv->io.tty_files.contains(static_cast<SceUID>(a0))
+        if (slot && slot->is_write && emuenv->io.tty_files.contains(static_cast<SceUID>(a0))
             && a2 && a2 < 2048 && Ptr<const char>(a1).valid(emuenv->mem)) {
             static std::atomic<unsigned> tty_lines{ 0 };
             if (tty_lines++ < 4000) {
@@ -1465,15 +1809,23 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                 LOG_INFO("Vitox [M9A.6] TTY fd {}: {}", static_cast<int>(a0), text);
             }
         }
+        const long long tl = vitox_tl_now(); // 0.5.0.86 DIAGNOSTIC timeline
         const CallResult vitox_result = ::call_import(*emuenv, cpu, nid, thread_id); // upstream-sync: results are returned, not written
+        if (tl) {
+            const std::string_view tn = slot && slot->sel ? slot->sel->name : "?";
+            const bool point = tn.starts_with("sceKernelSignal") || tn == "sceGxmEndScene" || tn == "sceGxmDisplayQueueAddEntry" || tn == "sceDisplaySetFrameBuf"
+                || tn.starts_with("sceKernelSetEventFlag") || tn.starts_with("sceKernelWait");
+            vitox_tl_add(slot && slot->sel ? slot->sel->name : "?", tl, a0, vitox_result.regs[0], point ? 0 : 150);
+        }
         // 0.0.24.59 (M9A.6 DIAGNOSTIC, read-only): imports that return a SCE error code, and every file/dir open with its
         // path and result - a game that silently stops loading usually got one of these (at most 40 lines per NID)
         const uint32_t ret = vitox_result.count ? vitox_result.regs[0] : read_reg(cpu, 0);
-        const char *nm = import_name(nid);
-        const std::string_view name = nm ? nm : "";
-        const bool is_open = name.find("Open") != std::string_view::npos && (name.starts_with("sceIo") || name.starts_with("_sceIo") || name.find("Fios") != std::string_view::npos);
+        const bool is_open = slot && slot->is_open;
         const bool is_error = (ret & 0xF0000000u) == 0x80000000u && ret != a0; // 0.0.24.64: r0 unchanged = a void import
-        if ((is_open || is_error) && note_import_result(nid)) {
+        if ((is_open || is_error)
+            && (slot ? slot->notes.load(std::memory_order_relaxed) < 40 && slot->notes.fetch_add(1, std::memory_order_relaxed) < 40 : note_import_result(nid))) {
+            const char *nm = import_name(nid);
+            const std::string_view name = nm ? nm : "";
             std::string path;
             if (is_open && a0 >= 0x80000000u && a0 < 0xF0000000u)
                 path = Ptr<const char>(a0).get(emuenv->mem) ? std::string(Ptr<const char>(a0).get(emuenv->mem), 0, 160) : std::string();
@@ -1482,11 +1834,40 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
         }
         return vitox_result;
     };
+    vitox_fast_imports(emuenv); // 0.5.0.85 PERF
+    {
+        int td = 0; // 0.5.0.89 DIAGNOSTIC: texdiag 61/71 = the profiler also names the translated blocks
+        if (std::ifstream f(cfg_root / "vitox-texdiag.txt"); !(f >> td))
+            td = 0;
+        const std::lock_guard<std::mutex> lock(vitox_jit_m);
+        vitox_jit_blocks.clear();
+        vitox_jit_mem = &emuenv->mem;
+        vitox_jit_block_hook = td >= 60 && td % 10 == 1 ? vitox_jit_note : nullptr;
+        vitox_jit_no_mxcsr_fix = td >= 60 && td % 10 == 8;
+    }
     ok = r.renderer && emuenv->kernel.init(emuenv->mem, call_import, emuenv->cfg.current_config.cpu_opt);
     emuenv->io.title_id = title_id;
     emuenv->io.app_path = title_id;
     emuenv->io.savedata = title_id;
     emuenv->io.user_id = "00";
+    { // 0.5.0.77 DIAGNOSTIC: texdiag 60..79 = performance tests on user 99, so that a scripted run never writes a user's saves
+        int m = 0;
+        std::ifstream mf(cfg_root / "vitox-texdiag.txt");
+        if ((mf >> m) && m >= 60 && m <= 79) {
+            emuenv->io.user_id = "99";
+            std::error_code ec;
+            const sfs::path t99 = s_vita_fs / "ux0" / "user" / "99";
+            if (m != 69) // 0.6.0.3: 69 = keep the test user's save of the last run (save -> restart -> load test)
+                sfs::remove_all(t99 / "savedata" / title_id, ec); // always a new game
+            sfs::create_directories(t99 / "savedata" / title_id, ec);
+            sfs::create_directories(t99 / "trophy", ec);
+            if (m >= 70) { // 0.5.0.83: 70..79 = 60..69, starting with a copy of user 00's save (which is only read)
+                sfs::copy(s_vita_fs / "ux0" / "user" / "00" / "savedata" / title_id, t99 / "savedata" / title_id, sfs::copy_options::recursive | sfs::copy_options::overwrite_existing, ec);
+                out("vitox texdiag {}: save copied to user 99: {}", m, ec ? ec.message() : std::string("ok"));
+            }
+            out("vitox texdiag {}: TEST USER 99 (the saves of user 00 are not used)", m);
+        }
+    }
     init_device_paths(emuenv->io);
     init_savedata_app_path(emuenv->io, emuenv->vita_fs_path);
     vfs::FileBuffer param_sfo;
@@ -1506,7 +1887,26 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
         init_device_paths(emuenv->io);
         std::error_code dlc_ec;
         unsigned dlc_count = 0;
-        for (auto it = sfs::directory_iterator(s_vita_fs / "ux0" / "addcont" / emuenv->io.addcont, dlc_ec); !dlc_ec && it != sfs::directory_iterator(); it.increment(dlc_ec))
+        // 0.5.0.65: the DLC is next to its game (console or USB), but it may also have been installed on the other one
+        sfs::path dlc_dir = s_vita_fs / "ux0" / "addcont" / emuenv->io.addcont;
+        if (addcont_name_ok(emuenv->io.addcont)) {
+            std::vector<sfs::path> usb_dlc;
+            if (usb)
+                usb_dlc.push_back(root.parent_path() / "dlc" / emuenv->io.addcont);
+            for (const sfs::path &u : usb_roots())
+                usb_dlc.push_back(u / "dlc" / emuenv->io.addcont);
+            for (size_t i = 0; i < usb_dlc.size(); ++i) {
+                const bool beside_game = usb && i == 0;
+                if (sfs::is_directory(usb_dlc[i], dlc_ec) && (beside_game || !sfs::is_directory(dlc_dir, dlc_ec))) {
+                    dlc_dir = usb_dlc[i];
+                    vitox_add_game_root("addcont/" + emuenv->io.addcont, dlc_dir);
+                    out("m8a setup: DLC folder on USB '{}'", u8(dlc_dir));
+                    break;
+                }
+            }
+            dlc_ec.clear();
+        }
+        for (auto it = sfs::directory_iterator(dlc_dir, dlc_ec); !dlc_ec && it != sfs::directory_iterator(); it.increment(dlc_ec))
             ++dlc_count;
         out("m8a setup: addcont0: -> ux0:{} ({} DLC folder(s))", emuenv->io.device_paths.addcont0, dlc_count);
         // 0.3.3.13: the LittleBigPlanet page-table workaround (0.3.1.9) was removed at the user's request (vitox_lbp_compat stays false)
@@ -1956,7 +2356,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             // 0.2.0.2 DIAGNOSTIC: texture cache experiment mode for this session (m9a6_texture_cache.cpp), default 0
             std::ifstream tf(cfg_root / "vitox-texdiag.txt");
             int mode = 0;
-            if (!(tf >> mode) || mode < 0 || mode > 53)
+            if (!(tf >> mode) || mode < 0 || mode > 79)
                 mode = 0;
             vitox_texdiag_mode = mode;
             if (mode == 38) { // 0.3.2.8 DIAGNOSTIC: the LittleBigPlanet page-table workaround off for this session
@@ -2060,14 +2460,28 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             if (!cursor_was_active) {
                 const auto tnow = std::chrono::steady_clock::now();
                 if (tnow >= live_tap_next_poll) {
-                    live_tap_next_poll = tnow + std::chrono::milliseconds(250);
+                    live_tap_next_poll = tnow + std::chrono::milliseconds(vitox_texdiag_mode >= 60 ? 60 : 250);
                     long long seq = -1;
                     float x = 0, y = 0;
                     if (read_live_tap(seq, x, y) && seq != live_tap_seq) {
                         live_tap_seq = seq;
                         if (x >= 1000) { // 0.3.0.7 DIAGNOSTIC: live controller press (bits = x - 1000, hold = y ms)
-                            vitox_host_live_press(static_cast<uint32_t>(x - 1000), static_cast<int>(y));
+                            float a[4] = {}; // 0.5.0.80: optional stick positions after x and y
+                            {
+                                std::ifstream f(live_tap_path);
+                                long long s2;
+                                float x2, y2;
+                                if (!(f >> s2 >> x2 >> y2 >> a[0] >> a[1] >> a[2] >> a[3]))
+                                    a[0] = a[1] = a[2] = a[3] = 0;
+                            }
+                            if (a[0] || a[1] || a[2] || a[3])
+                                vitox_host_live_stick(static_cast<uint32_t>(x - 1000), static_cast<int>(y), a[0], a[1], a[2], a[3]);
+                            else
+                                vitox_host_live_press(static_cast<uint32_t>(x - 1000), static_cast<int>(y));
                             out("vitox live press: buttons 0x{:X} hold {} ms (seq {})", static_cast<uint32_t>(x - 1000), static_cast<int>(y), seq);
+                        } else if (x <= -60 && x >= -79 && vitox_texdiag_mode >= 60) { // 0.5.0.87 DIAGNOSTIC: another test mode in a test session
+                            vitox_texdiag_mode = static_cast<int>(-x);
+                            out("vitox texdiag: live mode {} t={:.1f}s", vitox_texdiag_mode, std::chrono::duration<double>(tnow - t_run).count());
                         } else if (x >= 958 && y >= 542) { // 0.2.0.55 DIAGNOSTIC: not a touch - log two frames of scenes and dump the colour surfaces
                             vitox_scene_diag_frames.store(x >= 959 ? 3 : 240, std::memory_order_relaxed); // 0.2.0.65: x 958 = 240 frames
                             out("vitox live tap: scene diagnostic window requested (seq {})", seq);
@@ -2215,12 +2629,14 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                     }
                     // 0.0.24.57: the imports called in the last 30 s, most called first
                     std::vector<std::pair<uint64_t, uint32_t>> calls;
-                    for (size_t i = 0; i < k_import_slots; ++i) {
-                        const uint32_t nid = g_import_counts[i].nid.load(std::memory_order_relaxed);
-                        const uint64_t c = g_import_counts[i].calls.load(std::memory_order_relaxed);
-                        if (nid && c > g_import_seen[i])
-                            calls.emplace_back(c - g_import_seen[i], nid);
-                        g_import_seen[i] = c;
+                    static std::vector<VitoxImportStat> now(2048);
+                    static std::map<uint32_t, unsigned> seen; // the counts at the previous dump
+                    const unsigned nstat = vitox_import_stats(now.data(), static_cast<unsigned>(now.size()));
+                    for (unsigned i = 0; i < nstat; ++i) {
+                        unsigned &before = seen[now[i].nid];
+                        if (now[i].calls > before)
+                            calls.emplace_back(now[i].calls - before, now[i].nid);
+                        before = now[i].calls; // a new session starts at 0
                     }
                     std::sort(calls.begin(), calls.end(), std::greater<>());
                     std::string top;
@@ -2312,8 +2728,26 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
                         static_cast<int>(t->get_status()), t->cpu ? read_pc(*t->cpu) : 0u, t->cpu ? read_lr(*t->cpu) : 0u, vitox_last_import_nid(tid));
             }
         }
-        emuenv->renderer->preclose_action();
+        // 0.5.0.100: a command list waits (WaitSyncObject) until the display queue has shown the buffer it draws to. The queue
+        // and the guest threads are gone by now, so nobody signals that any more and the render thread never came back:
+        // quitting Gravity Rush 7-11 s after its start (loading, frames queued) hung here until the 15 s watchdog restarted
+        // the app. Release every such wait first, as sceGxmTerminate does.
+        const auto release_sync_waits = [&] {
+            std::lock_guard<std::mutex> guard(emuenv->gxm.sync_objects_mutex);
+            for (SceGxmSyncObject *so : emuenv->gxm.sync_objects) {
+                {
+                    std::lock_guard<std::mutex> so_guard(so->lock);
+                    so->being_deleted = true;
+                }
+                so->cond.notify_all();
+            }
+        };
+        if (r.timed_out || r.trapped || r.load_exec)
+            release_sync_waits();
+        // 0.5.0.98: the render thread first (upstream: preclose_action first). preclose_action stops the GPU wait thread, and
+        // a render thread inside new_frame waits for exactly that thread (last_frame_waited)
         renderer::stop_render_thread(*emuenv->renderer);
+        emuenv->renderer->preclose_action();
         if (r.timed_out || r.trapped || r.load_exec) {
             // the guest never reached sceGxmTerminate: do what it does before the join (as the M7B.2 early stop)
             emuenv->gxm.display_queue.abort();
@@ -2321,16 +2755,8 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
             if (emuenv->gxm.display_host_thread.joinable())
                 DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(emuenv->gxm.display_host_thread.native_handle()), GetCurrentProcess(), &h, SYNCHRONIZE,
                     FALSE, 0);
-            if (h && WaitForSingleObject(h, 2000) == WAIT_TIMEOUT) {
-                std::lock_guard<std::mutex> guard(emuenv->gxm.sync_objects_mutex);
-                for (SceGxmSyncObject *so : emuenv->gxm.sync_objects) {
-                    {
-                        std::lock_guard<std::mutex> so_guard(so->lock);
-                        so->being_deleted = true;
-                    }
-                    so->cond.notify_all();
-                }
-            }
+            if (h && WaitForSingleObject(h, 2000) == WAIT_TIMEOUT)
+                release_sync_waits();
             bool still_blocked = h && WaitForSingleObject(h, 3000) != WAIT_OBJECT_0;
             if (still_blocked) {
                 // 0.0.27.2: last resort - the upstream abort flag (its loop checks it before every callback)
@@ -2431,6 +2857,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     vitox_set_external_presenter(nullptr);
     if (threads_gone) {
         io_deinit(emuenv->io);
+        vitox_fast_imports(nullptr);
         delete emuenv;
     }
     out("vitox gpu mem cleanup: after kernel/mem deinit + ~EmuEnvState | {}", gpu_mem());
@@ -2457,7 +2884,7 @@ extern "C" VitoxLaunchResult vitox_homebrew_launch_run(const VitoxCoreHost *host
     auto apps_cmp = apps_before;
     apps_cmp.erase(title_id);
     const bool data_kept = std::includes(data_after.begin(), data_after.end(), data_before.begin(), data_before.end());
-    const bool root_same = tree(root) == root_before;
+    const bool root_same = tree(guard_root) == root_before;
     r.root_safety = apps_after == apps_cmp && data_kept && root_same && sfs::exists(s_app / "eboot.bin", ec) && (!config->staged_pgf || r.root_safety_staging);
     out("m8a root safety: other ux0:app entries unchanged={} ({}) | ux0:data entries kept={} (before {} after {}) | homebrew root unchanged={} -> {}",
         apps_after == apps_cmp, apps_cmp.size(), data_kept, data_before.size(), data_after.size(), root_same, pf(r.root_safety));

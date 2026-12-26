@@ -5,6 +5,9 @@
     <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
+    <VitoxUsbSim Condition="'$(VitoxUsbSim)'==''">0</VitoxUsbSim>
+    <VitoxFwTest Condition="'$(VitoxFwTest)'==''">0</VitoxFwTest>
+    <VitoxUsbSelftest Condition="'$(VitoxUsbSelftest)'==''">0</VitoxUsbSelftest>
     <ProjectGuid>{3B7C2E41-6F0A-4D8E-9C51-7A2D0E4B1F01}</ProjectGuid>
     <RootNamespace>VitoxM1Probe</RootNamespace>
     <ProjectName>Vitox</ProjectName><!-- 0.1.1.12: file names without M1Probe (package identity unchanged: Vitox.M1Probe) -->
@@ -62,8 +65,8 @@
       <ExceptionHandling>Async</ExceptionHandling>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <AdditionalOptions>/utf-8 /bigobj /permissive- %(AdditionalOptions)</AdditionalOptions>
-      <PreprocessorDefinitions>_UNICODE;UNICODE;VITOX_DS4=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>C:\Vitox\Vita3K\external\VulkanMemoryAllocator-Hpp\Vulkan-Headers\include;C:\Vitox\Vita3K\external\dynarmic\src;$(CoreOut)\vitox-patched;C:\Vitox\Vitox-M3\core-probe;C:\Vitox\Vitox-M3\compat;C:\Vitox\Vita3K\external\miniz;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_UNICODE;UNICODE;VITOX_DS4=1;VITOX_USB_SIM=$(VitoxUsbSim);VITOX_FW_TEST=$(VitoxFwTest);VITOX_USB_SELFTEST=$(VitoxUsbSelftest);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>C:\Vitox\Vita3K\external\SPIRV-Cross;C:\Vitox\Vita3K\external\VulkanMemoryAllocator-Hpp\Vulkan-Headers\include;C:\Vitox\Vita3K\external\dynarmic\src;$(CoreOut)\vitox-patched;C:\Vitox\Vitox-M3\core-probe;C:\Vitox\Vitox-M3\compat;C:\Vitox\Vita3K\external\miniz;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -85,6 +88,8 @@
   <ItemGroup>
     <ClInclude Include="src\common.h" />
     <ClCompile Include="src\app.cpp" />
+    <ClCompile Include="src\vitox_dxbc.cpp" />
+    <ClCompile Include="C:\Vitox\Vita3K\external\SPIRV-Cross\spirv_hlsl.cpp" />
     <ClCompile Include="src\ds4_bridge.cpp" />
     <ClCompile Include="src\ds4_udp.cpp" />
     <ClCompile Include="src\ds4_stub.cpp" />
@@ -115,6 +120,13 @@
     <ClCompile Include="src\perf_stats.cpp" />
     <ClCompile Include="src\library_install.cpp" />
     <ClCompile Include="src\firmware_setup.cpp" />
+    <ClCompile Include="src\storage.cpp" />
+    <ClCompile Include="src\usb_fs.cpp" />
+    <ClCompile Include="src\usb_ui_test.cpp" Condition="'$(VitoxUsbSelftest)'=='2'" />
+    <ClCompile Include="src\usb_selftest.cpp" Condition="'$(VitoxUsbSelftest)'=='1'">
+      <AdditionalIncludeDirectories>C:\Vitox\Vita3K-next\external\boost;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>BOOST_ALL_NO_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="src\game_config.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -127,6 +139,8 @@
     <!-- 0.0.11.0 (M6A): Mesa 26.2.5 Dozen built for WindowsStore (C:\Vitox\Vitox-M6) + Windows SDK redist DXIL validator -->
     <None Include="m6a\vulkan_dzn.dll"><DeploymentContent>true</DeploymentContent><Link>vulkan_dzn.dll</Link></None>
     <None Include="m6a\dxil.dll"><DeploymentContent>true</DeploymentContent><Link>dxil.dll</Link></None>
+    <!-- 0.5.0.6 (Xbox One family SM 5.1 experiment): HLSL -> DXBC compiler, Windows SDK redist -->
+    <None Include="m6a\d3dcompiler_47.dll"><DeploymentContent>true</DeploymentContent><Link>d3dcompiler_47.dll</Link></None>
     <!-- 0.0.13.0 (M6C): Vita3K's prebuilt built-in SPIR-V (vita3k/shaders-builtin), loaded from static_assets -->
     <None Include="m6c\shaders-builtin\overlay\overlay.frag.spv"><DeploymentContent>true</DeploymentContent><Link>shaders-builtin\overlay\overlay.frag.spv</Link></None>
     <None Include="m6c\shaders-builtin\overlay\overlay.vert.spv"><DeploymentContent>true</DeploymentContent><Link>shaders-builtin\overlay\overlay.vert.spv</Link></None>

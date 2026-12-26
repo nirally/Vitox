@@ -33,7 +33,7 @@
 #include <psapi.h>
 
 #include "vitox_touch_cursor_shaders.h" // 0.0.24.54: shaders/touch_cursor.hlsl (fxc)
-#include "vitox_loading_shaders.h" // 0.0.24.198: shaders/loading_screen.hlsl (fxc)
+#include "vitox_loading_shaders.h"
 #include "vitox_ui_shaders.h"      // 0.0.25.0: shaders/overlay.hlsl (fxc) - the R3 quick menu
 
 #include <cmath>
@@ -56,6 +56,8 @@ std::string vitox_sha256_hex(const void *data, size_t size); // Vitox-M3 compat/
 
 using winrt::com_ptr;
 
+extern "C" long long vitox_tl_now(); // DIAGNOSTIC timeline (compat/vitox_timeline.h)
+extern "C" void vitox_tl_add(const char *what, long long t0, unsigned a, unsigned b, unsigned min_us);
 namespace vitox {
 
 namespace {
@@ -207,6 +209,7 @@ public:
         d12_->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), copy_fence_.put_void());
         d12_->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), pre_fence_.put_void());
         event_ = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+        copy_event_ = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
         if (!headless_)
             cursor_init();
         plog("bind: host fences frame=%p copy=%p | variant %s", static_cast<void *>(frame_fence_.get()), static_cast<void *>(copy_fence_.get()),
@@ -255,6 +258,7 @@ public:
         if (index >= n_ || !images_[index])
             return false;
         std::lock_guard<std::mutex> present_lock(present_m_); // 0.0.25.0: present_overlay() runs on the launcher thread
+        long long tl = vitox_tl_now(); // DIAGNOSTIC timeline (0 = off)
         if (frames_ == 1800)
             mem_breakdown("in session (host frame 1800)");
         FrameOps op;
@@ -285,6 +289,8 @@ public:
                 w = WaitForSingleObjectEx(waitable_, 1900, FALSE);
             }
             op.pace_ok = w == WAIT_OBJECT_0;
+            vitox_tl_add("host-latency", tl, 0, 0, 0);
+            tl = vitox_tl_now();
             op.pace_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             pace_total_ms_ += op.pace_ms;
             pace_max_ms_ = std::max(pace_max_ms_, op.pace_ms);
@@ -387,8 +393,11 @@ public:
         op.copy_value = ++copy_value_;
         op.signal_copy = queue_->Signal(copy_fence_.get(), op.copy_value);
         done_copy_[index] = op.copy_value;
+        vitox_tl_add("host-record", tl, 0, 0, 0);
+        tl = vitox_tl_now();
         if (!headless_)
             op.present = sc_->Present(1, 0);
+        vitox_tl_add("host-present", tl, 0, 0, 0);
         op.frame_value = ++frame_value_;
         op.signal_frame = queue_->Signal(frame_fence_.get(), op.frame_value);
         done_[index] = op.frame_value;
@@ -478,6 +487,9 @@ public:
         if (event_)
             CloseHandle(event_);
         event_ = nullptr;
+        if (copy_event_)
+            CloseHandle(copy_event_);
+        copy_event_ = nullptr;
         if (waitable_)
             CloseHandle(waitable_);
         waitable_ = nullptr;
@@ -514,13 +526,13 @@ private:
         if (copy_fence_->GetCompletedValue() >= done_copy_[index])
             return true;
         const auto t0 = std::chrono::steady_clock::now();
-        copy_fence_->SetEventOnCompletion(done_copy_[index], event_);
-        DWORD w = WaitForSingleObjectEx(event_, std::min<uint32_t>(timeout_ms, 100), FALSE);
+        copy_fence_->SetEventOnCompletion(done_copy_[index], copy_event_);
+        DWORD w = WaitForSingleObjectEx(copy_event_, std::min<uint32_t>(timeout_ms, 100), FALSE);
         if (w != WAIT_OBJECT_0)
             watchdog_check("copy fence not reached within 100 ms");
         if (w != WAIT_OBJECT_0 && timeout_ms > 100) {
-            copy_fence_->SetEventOnCompletion(done_copy_[index], event_);
-            w = WaitForSingleObjectEx(event_, timeout_ms - 100, FALSE);
+            copy_fence_->SetEventOnCompletion(done_copy_[index], copy_event_);
+            w = WaitForSingleObjectEx(copy_event_, timeout_ms - 100, FALSE);
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++copy_waits_;
@@ -1203,6 +1215,7 @@ private:
     bool present_loading(uint32_t done, uint32_t total, const char *title) override {
         if (headless_ || !sc_ || !loading_ok_ || !cursor_ok_)
             return false;
+
         std::lock_guard<std::mutex> present_lock(present_m_);
         const auto now = std::chrono::steady_clock::now();
         if (!loading_frames_)
@@ -1340,6 +1353,7 @@ private:
     std::vector<uint64_t> done_, done_copy_; // per image: frame / copy fence value of its last host use
     com_ptr<ID3D12Fence> vk_fence_, frame_fence_, copy_fence_, pre_fence_;
     HANDLE event_ = nullptr;
+    HANDLE copy_event_ = nullptr; // 0.5.0.92: wait_copy_done, called while present() runs on the present thread
     HANDLE waitable_ = nullptr; // production: frame-latency waitable object
     uint32_t watchdog_ = 0;
     uint64_t watchdog_frame_ = 0;
@@ -1584,7 +1598,21 @@ std::string probe_m7a(void *core_window, unsigned width, unsigned height, void (
 
 // M8A: the user-selectable homebrew launcher. Which app runs, and whether the presenter is visual or headless, comes
 // from D:\DevelopmentFiles\Vitox\homebrew\vitox-launch.txt at run time - nothing about the app is in this package.
+#if VITOX_FW_TEST
+// DIAGNOSTIC build (separate package identity, never a release): a first boot. Everything is in the test app's own
+// LocalState, so the installed Vitox is neither seen nor changed. The scripted buttons are written at every start.
+const wchar_t *const kDevRoot = [] {
+    static std::wstring root;
+    root = std::wstring(winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path()) + L"\\dev-0605"; // a new folder = a first boot again
+    CreateDirectoryW(root.c_str(), nullptr);
+    CreateDirectoryW((root + L"\\homebrew").c_str(), nullptr);
+    std::ofstream(root + L"\\homebrew\\vitox-launch.txt") << "presenter=visual\nui=launcher\nui_script=ui-script.txt\n";
+    std::ofstream(root + L"\\homebrew\\ui-script.txt") << "8000 A\n600000 A\n660000 A\n"; // every start: the download (resumed if it was cut off), Done, the storage question
+    return root.c_str();
+}();
+#else
 const wchar_t *const kDevRoot = L"D:\\DevelopmentFiles\\Vitox";
+#endif
 static const wchar_t *kM8aDevRoot = kDevRoot;
 bool m8a_launch_headless() {
     return vitox_launcher_read_config(kM8aDevRoot).headless;

@@ -16,6 +16,9 @@
 // the license is copied to vita-fs\ux0\license\<TITLE_ID>\<CONTENT_ID>.rif (upstream copy_license) where the launcher
 // gives it to Vita3K's loader. Other encrypted content (no license) and Vitamin dumps are refused. Extraction goes to <dev_root>\.vitox-install first and is moved into place only when every file extracted
 // (miniz checks each CRC); a replaced install is removed only after the new one is in place.
+// 0.5.0.65: with Game Storage set to a USB drive, games go to <drive>\Vitox\games and their DLC to <drive>\Vitox\dlc
+// (storage.h). An installed game keeps its place: a reinstall, update or DLC goes where the game is. Homebrew apps stay
+// on the console.
 #pragma once
 
 #include <cstdint>
@@ -36,6 +39,7 @@ void library_set_ui_sounds(bool on); // saved at once
 // folder's own files are listed, on every USB drive that has it - the drive letter / name does not matter.
 std::wstring library_install_folder();
 void library_set_install_folder(const std::wstring &folder); // saved at once
+void library_save(); // 0.5.0.65: after a storage:: setting changed (storage.h, same file)
 
 namespace install {
 
@@ -87,6 +91,9 @@ struct Item {
     // decrypt_install_nonpdrm; license_src = the license to use when the archive has none (an update: its game's .rif)
     bool nonpdrm = false;
     std::wstring license_src;
+    // 0.5.0.65: installed on a USB drive (storage.h); where = for the user, work = the temporary folder on that volume
+    bool usb = false;
+    std::wstring where, work;
     // result
     bool done = false, ok = false;
     std::wstring result;
@@ -107,6 +114,7 @@ struct Snapshot {
     std::vector<Item> items;
     uint64_t need_bytes = 0, free_bytes = 0;
     bool space_ok = true;
+    std::wstring where; // 0.5.0.65: the storage need_bytes / free_bytes are about ("the console", a drive's name)
     uint64_t done_bytes = 0, total_bytes = 0;
     std::wstring current; // the file being extracted
     bool cancelling = false, cancelled = false;

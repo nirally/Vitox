@@ -2,14 +2,15 @@
 
 # Vitox
 
-**Vitox** is a PlayStation Vita runtime for the **Xbox Series X|S** (Developer Mode). It packages the
-[Vita3K](https://github.com/Vita3K/Vita3K) emulator core as a UWP app with a console-friendly library
-launcher, so commercial Vita games and homebrew can be installed from a USB drive and played on an Xbox.
+**Vitox** is a PlayStation Vita runtime for the **Xbox Series X|S** and, as an experiment, the **Xbox One** (Developer
+Mode). It packages the [Vita3K](https://github.com/Vita3K/Vita3K) emulator core as a UWP app with a console-friendly library
+launcher, so commercial Vita games and homebrew can be installed from a USB drive and played on an Xbox. The same
+package works on all of them. Xbox One support is experimental and has **only been tested on the Xbox One X**.
 
-> **Alpha (version 0.5).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
+> **Alpha (version 0.6).** Vitox is in alpha and will keep getting updates. Not every game runs correctly yet, so
 > expect bugs and games that do not start. If you find a bug, please report it in
 > [Issues](https://github.com/nirally/Vitox/issues) (game name, title ID and what happened) so it can be fixed.
-> Download the latest build (`vitox-0.5.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
+> Download the latest build (`vitox-0.6.zip`) from [Releases](https://github.com/nirally/Vitox/releases).
 
 ---
 
@@ -32,16 +33,23 @@ the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touc
 - **Vulkan on Xbox through Mesa Dozen (Vulkan-on-D3D12)**: a WindowsStore build of Mesa 26.2.5 `dzn`, patched
   for the Xbox GPU (see `mesa/`). Fixes include 16-bit precision handling, aligned vertex input
   (vertex repacking in the Vita3K core), depth-surface handling and PSO compatibility.
+- **Xbox One support (experimental, only tested on the Xbox One X)**: Direct3D 12 on the Xbox One X stops at Shader Model 5.1, so Vitox translates the game shaders to
+  HLSL and compiles them on the console instead of using DXIL. Vitox picks the right path by itself. See
+  [Xbox One (experimental)](#xbox-one-experimental).
 - **Import gating**: every Vita system-library function (NID) a game calls is explicitly selected and
   reviewed (`core/core-probe/vitox_import_dispatch.cpp`); unselected calls stop the game cleanly instead of
   running unknown code. Network/ad-hoc features stay disabled (no real network traffic).
 - **Library launcher** (D3D12 + Direct2D): game cards with artwork, per-game options, an in-game quick menu
   (press **R3**) and a "Return to Launcher" flow.
+- **First setup**: Vitox downloads the three PS Vita firmware files it needs from Sony's servers (or takes them from a
+  USB drive), then asks where games should be installed.
+- **Games on a USB drive**: install games to a USB drive and play them straight from it, so they take no space on the
+  Xbox, and move installed games between the Xbox and the drive. See [Games on a USB drive](#games-on-a-usb-drive).
 - **USB installer**: the "+" tile installs `.zip` / `.vpk` archives from a USB drive: games, updates,
   DLC and homebrew. NoNpDrm dumps are decrypted during installation (PFS, as upstream Vita3K does).
 - **Settings**: controller remapping and stick dead zones, internal resolution upscaling up to 4K (1x–4x),
   asynchronous shader compilation and shader pre-warming (with a loading screen), a performance statistics
-  overlay (FPS / memory / CPU), library options (hide homebrew), launcher sounds on/off, SteamGridDB artwork (your own API key).
+  overlay (FPS / memory / CPU), library options (game storage, hide homebrew), launcher sounds on/off, SteamGridDB artwork (your own API key).
 - **Per-game settings**: resolution, shader options and overlay can be set per title; uninstall with or
   without save data.
 - **Saves, trophies, DLC**: save data and trophies are stored as on Vita3K; trophy unlocks show a banner
@@ -55,13 +63,15 @@ the Vitox quick menu, and **L3** to show a cursor that simulates the Vita's touc
 
 ## Tested games
 
+Tested on an Xbox Series X. For the Xbox One, see [Xbox One (experimental)](#xbox-one-experimental).
+
 | Game | Title ID | Region | Status | Notes |
 |---|---|---|---|---|
 | VA-11 HALL-A: Cyberpunk Bartender Action | PCSE00756 | US | ✅ Playable | Tutorial + chapters, saves, trophies, 30-minute stability run |
 | Danganronpa Another Episode: Ultra Despair Girls | PCSE00692 | US | ✅ Playable | Picture, sound and movies OK; save/load OK |
 | Persona 4: Dancing All Night | PCSE00764 | US | ✅ Playable | Models, rhythm sync and input timing OK; save/load OK; DLC works |
 | Gravity Rush | PCSA00011 | US | ✅ Playable | Geometry, lighting and character colours fixed; title screen needs a touch (press **L3** for the touch cursor) |
-| Catherine: Full Body | PCSG01179 | JP | ✅ Playable | Gameplay, menus and text OK; save/load not yet tested |
+| Catherine: Full Body | PCSG01179 | JP | ✅ Playable | Gameplay, menus and text OK; settings survive a restart, story save/load not yet tested |
 | Persona 3: Dancing in Moonlight | PCSE01274 | US | ✅ Playable | Plays without issues |
 | Persona 5: Dancing in Starlight | PCSE01275 | US | ✅ Playable | Plays without issues |
 | Hatsune Miku: Project DIVA X | PCSE00867 | US | ✅ Playable | Plays without issues |
@@ -80,9 +90,9 @@ it to the table.
 
 ## Installing on Xbox
 
-These steps assume your Xbox Series X|S is already in **Developer Mode**.
+These steps assume your Xbox Series X|S or Xbox One is already in **Developer Mode**.
 
-1. Download `vitox-0.5.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
+1. Download `vitox-0.6.zip` (or the newest release) from [Releases](https://github.com/nirally/Vitox/releases) on your PC and extract it. It
    contains `Vitox_<version>_x64.msix` (the app), its certificate (`.cer`) and `Microsoft.VCLibs.x64.14.00.appx`
    (a required dependency), plus a `ds4-bridge` folder for the optional [wireless DualShock 4](#wireless-dualshock-4-optional).
 2. On the Xbox, open **Dev Home** and note the **Remote Access** address (enable *Remote Access* in Dev Home
@@ -92,16 +102,24 @@ These steps assume your Xbox Series X|S is already in **Developer Mode**.
 4. In **Home > My games & apps**, choose **Add**, select the `.msix` file and press **Next**. Add
    `Microsoft.VCLibs.x64.14.00.appx` as a dependency, then press **Start** and wait until the installation completes.
 5. On the Xbox, find **Vitox** under *Games & apps*. Set it to run as a **Game** (press the Menu button on the tile >
-   *View details* > *App type: Game*) so it gets the full game memory.
-6. Start Vitox. On first start it asks for the PS Vita firmware (see [Firmware](#firmware)); then install your games
-   with the **+** tile from a USB drive.
+   *View details* > *App type: Game*) so it gets the full game memory. On an **Xbox One**, also do the step in
+   [Xbox One (experimental)](#xbox-one-experimental), or games will not start.
+6. Start Vitox. The first setup gets the PS Vita firmware (see [Firmware](#firmware)) and asks where games should be
+   installed (see [Games on a USB drive](#games-on-a-usb-drive)); then install your games with the **+** tile from a
+   USB drive.
 
 To update, install the new `.msix` the same way; your games, saves and settings are kept.
 
 ## Firmware
 
-On first start Vitox asks for three PS Vita firmware files. Download them from Sony's servers (right click each link -> "Save link as..."), copy them to a USB
-drive (any name, any folder), connect it to the console and press **A** on the setup screen:
+Vitox needs three PS Vita firmware files to run games. On the first start the **Welcome to Vitox** screen offers two ways
+to get them:
+
+- **Press A to download them.** Vitox gets the files from Sony's official update servers (about 320 MB) and checks each
+  one before installing it. The Xbox needs an internet connection and about 1 GB of free space. If the download stops,
+  the files marked READY are kept, so you can simply try again.
+- **Press X to use a USB drive.** Download the files on a PC (right click each link -> "Save link as..."), copy them to a
+  USB drive (any name, any folder) and connect it to the console:
 
 | Package | Download (official Sony server) |
 |---|---|
@@ -111,6 +129,55 @@ drive (any name, any folder), connect it to the console and press **A** on the s
 
 Two of these files have the same name, so rename one (for example `PREINST.PUP`); Vitox recognises each file by its
 contents. See also the [Vita3K Quickstart guide](https://vita3k.org/quickstart#firmware).
+
+## Games on a USB drive
+
+After the firmware, Vitox asks **Where should games be installed?** If you used an older version of Vitox, you get only
+this question.
+
+- **This Xbox**: games go to the console's DevelopmentFiles storage, as before.
+- **USB drive**: games are installed to the drive and played straight from it, so they take no space on the Xbox.
+
+Press **B** to decide later. You can change the answer at any time in **Settings > Library > Game Storage**.
+
+**Moving games:** if you choose the USB drive and already have games on the Xbox, Vitox offers to move them (and back
+again if you switch to the Xbox). Pick the games you want; each one is copied and checked first, and only then is the old
+copy deleted. Do not remove the drive or turn off the Xbox while games are being moved.
+
+Good to know:
+
+- **Saves and trophies always stay on the Xbox**, so moving a game does not touch them.
+- You can plug the drive into another Xbox that has Vitox 0.6 and play its games there. Saves do not travel with the
+  drive.
+- Format the drive as **NTFS or exFAT** for media use. Vitox only uses its own folder, `Vitox`; your other files are not
+  changed.
+- Keep the drive connected while you play. If it is not connected, its games cannot be started until you connect it again.
+- Homebrew apps are always installed on the Xbox.
+- The archives you install from can be on the same drive.
+
+## Xbox One (experimental)
+
+The Xbox One uses the same package as the Xbox Series X|S. Support is **experimental** and has
+**only been tested on the Xbox One X**:
+
+- **Xbox One X**: tested, see the table below.
+- **Xbox One and Xbox One S**: **not tested yet**. Vitox should install and use the same path as on the One X, but the
+  graphics chip of these consoles is much weaker, so expect lower frame rates, and some games may not run. If you try
+  one, please open an issue and tell us how it went.
+
+**Needed once:** in Dev Home, set the console's **default app type** to **Game**, then restart the console. Without it, the
+One X gives Vitox no Direct3D 12 and games do not start (setting only Vitox to *Game* was not enough on our console).
+
+| Game | Result on Xbox One X |
+|---|---|
+| Gravity Rush | Mostly 30 FPS, with occasional frame dips into the 20s |
+| Persona 3: Dancing in Moonlight | 30 FPS |
+| VA-11 HALL-A | 30 FPS |
+| Catherine: Full Body | 30 FPS |
+
+These were short tests, and the other games under [Tested games](#tested-games) were only tested on an Xbox Series X.
+The first start of a game can take longer on the One X, because its shaders are compiled on the console; they are kept
+for the next start. Playing from a USB drive was tested on the Series X and the One X.
 
 ## Wireless DualShock 4 (optional)
 
@@ -219,7 +286,7 @@ Developer Mode.
 
 1. Clone Vita3K at the commit above (with submodules) next to this repository.
 2. Build Mesa 26.2.5 Dozen for WindowsStore with `mesa/vitox-uwp-mesa-26.2.5.patch` → `vulkan_dzn.dll`,
-   and take `dxil.dll` from the Windows SDK redistributables; put both in `app/m6a/`.
+   and take `dxil.dll` and `d3dcompiler_47.dll` (x64) from the Windows SDK redistributables; put all three in `app/m6a/`.
 3. Configure and build the core: `core/core-build` with CMake (x64, Release) → static libraries.
 4. Build the app: `app/scripts/build.bat` (signs the package with your own test certificate; the certificate
    and its password are not part of this repository).
@@ -236,6 +303,7 @@ PS Vita firmware.
 - [Vita3K-Plus](https://github.com/nckstwrt/Vita3K-Plus) by nckstwrt: several Killzone: Mercenary fixes (texture
   copies, shader maths, mip level selection) follow the approach of that fork, and 0.4 includes several of its shader
   translation and video/audio fixes.
+- [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross): translates the game shaders for the Xbox One.
 - [SteamGridDB](https://www.steamgriddb.com/) for optional artwork.
 
 Vitox is not affiliated with Sony, Microsoft or the Vita3K team. "PlayStation" and "PS Vita" are trademarks of

@@ -4,6 +4,8 @@
 // M6C.1 (0.0.13.1): sync-stall instrumentation - per-submit records, a counting vkQueueSubmit hook on the default
 // dispatcher (every submit NOT made here), one Vulkan+host snapshot at the first host wait > 100 ms, control variants.
 #include "vitox_external_present_vk.h"
+#include "vitox_cmd_thread.h"
+#include "vitox_timeline.h"
 
 #include <renderer/vulkan/screen_renderer.h>
 #include <renderer/vulkan/state.h>
@@ -20,11 +22,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 using renderer::vulkan::ScreenRenderer;
+
+extern int vitox_texdiag_mode; // 0.2.0.2 DIAGNOSTIC, defined in m9a6_texture_cache.cpp
 
 namespace {
 
@@ -84,6 +93,67 @@ struct XpState {
     VkDevice dev = VK_NULL_HANDLE;
 };
 XpState g;
+
+// 0.5.0.92 PERF (Xbox One, with the GPU command worker): the host's present blocks until the worker has submitted the frame,
+// 8-9 ms with a full worker. On a thread of its own the render thread goes on with the next frame meanwhile. An image is
+// used again only after its present went out (vitox_xp_acquire), so at most images - 1 presents wait.
+struct PresentThread {
+    std::mutex m;
+    std::condition_variable work, idle;
+    std::deque<std::pair<uint32_t, std::function<void()>>> jobs; // image, present
+    uint32_t running = ~0u; // image being presented
+    bool quit = false;
+    std::thread th;
+
+    void post(uint32_t image, std::function<void()> fn) {
+        {
+            const std::lock_guard<std::mutex> lock(m);
+            jobs.emplace_back(image, std::move(fn));
+            if (!th.joinable()) {
+                quit = false;
+                th = std::thread([this] { loop(); });
+            }
+        }
+        work.notify_one();
+    }
+    void loop() {
+        SetThreadDescription(GetCurrentThread(), L"Vitox present");
+        std::unique_lock<std::mutex> lock(m);
+        for (;;) {
+            work.wait(lock, [this] { return quit || !jobs.empty(); });
+            if (jobs.empty())
+                return;
+            const auto job = std::move(jobs.front());
+            jobs.pop_front();
+            running = job.first;
+            lock.unlock();
+            job.second();
+            lock.lock();
+            running = ~0u;
+            idle.notify_all();
+        }
+    }
+    bool busy(uint32_t image) const { // ~0 = any
+        if (image == ~0u)
+            return running != ~0u || !jobs.empty();
+        return running == image || std::any_of(jobs.begin(), jobs.end(), [image](const auto &j) { return j.first == image; });
+    }
+    void wait(uint32_t image) {
+        std::unique_lock<std::mutex> lock(m);
+        idle.wait(lock, [this, image] { return !busy(image); });
+    }
+    void stop() { // everything posted is presented first
+        {
+            const std::lock_guard<std::mutex> lock(m);
+            if (!th.joinable())
+                return;
+            quit = true;
+        }
+        work.notify_one();
+        th.join();
+    }
+};
+PresentThread &g_present_thread = *new PresentThread; // never destroyed: the app may exit during a game
 
 // Counting hook on VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit: everything Vita3K submits through vulkan-hpp. The
 // external presenter's own submit calls the driver entry point directly and is never counted here.
@@ -506,6 +576,7 @@ std::vector<vk::Image> vitox_xp_create_images(ScreenRenderer &screen) {
             return out;
     }
 
+    vitox_cmd_thread_install(dev); // 0.5.0.82 PERF: before the counting hooks below, which then wrap it
     // M6C.1: count every other vkQueueSubmit (Vita3K re-initialises the dispatcher per device, so install per image set)
     if (VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit != &counting_queue_submit) {
         g.real_queue_submit = VULKAN_HPP_DEFAULT_DISPATCHER.vkQueueSubmit;
@@ -640,6 +711,7 @@ void vitox_xp_destroy_images(ScreenRenderer &screen) {
     if (g.images.empty() && !g.timeline)
         return;
     const VkDevice dev = static_cast<VkDevice>(screen.state.device);
+    g_present_thread.stop();
     screen.state.device.waitIdle();
     g_presenter->release();
     auto destroy_image = dev_fn<PFN_vkDestroyImage>(dev, "vkDestroyImage");
@@ -671,14 +743,18 @@ void vitox_xp_destroy_images(ScreenRenderer &screen) {
 bool vitox_xp_acquire(ScreenRenderer &screen) {
     if (g.images.empty())
         return false;
+    vitox_cmd_thread_claim(); // 0.5.0.82 PERF: this is the render thread
     const uint32_t idx = g.next;
     g.next = (g.next + 1) % static_cast<uint32_t>(g.images.size());
     screen.swapchain_image_idx = idx;
     g.stats.acquires++;
     g.other_since_acquire = 0;
     const VkDevice dev = static_cast<VkDevice>(screen.state.device);
+    const long long tl = vitox_tl_now();
+    g_present_thread.wait(idx);
     const auto t0 = std::chrono::steady_clock::now();
     bool free = g_presenter->wait_image_free(idx, 100);
+    vitox_tl_add("xp-image-wait", tl, idx, 0, 0);
     if (!free) {
         // M6C.1: first wait > 100 ms -> ONE detailed snapshot (Vulkan half here, host half from the presenter)
         g.stats.stalls++;
@@ -709,14 +785,17 @@ bool vitox_xp_acquire(ScreenRenderer &screen) {
     return free;
 }
 
+unsigned vitox_frame_no = 0; // frames presented (render thread)
 void vitox_xp_submit_present(ScreenRenderer &screen) {
+    ++vitox_frame_no;
     auto &st = screen.state;
     const VkDevice dev = static_cast<VkDevice>(st.device);
     const uint32_t idx = screen.swapchain_image_idx;
     VkCommandBuffer cb = static_cast<VkCommandBuffer>(screen.current_cmd_buffer);
     VkFence fence = static_cast<VkFence>(screen.fences[idx]);
     VkQueue queue = static_cast<VkQueue>(st.general_queue);
-    auto queue_submit = dev_fn<PFN_vkQueueSubmit>(dev, "vkQueueSubmit");
+    // 0.5.0.82 PERF: through the command thread when it is on (in the order of the recorded commands)
+    auto queue_submit = vitox_cmd_thread_active() ? &vitox_cmd_thread_submit : dev_fn<PFN_vkQueueSubmit>(dev, "vkQueueSubmit");
     uint64_t value = 0, counter_after = 0;
     VkResult r;
     if (g.stats.gpu_sync) {
@@ -782,10 +861,19 @@ void vitox_xp_submit_present(ScreenRenderer &screen) {
         g.stats.last_present_frame = n;
     }
     // variant B: the CPU already waited for `value`, so the host gets 0 (no queue Wait)
-    const bool presented = g_presenter->present(idx, g.variant == VitoxXpVariant::B_CpuWait ? 0 : value);
-    presented ? g.stats.presents_ok++ : g.stats.presents_failed++;
-    if (frame_logged(n) || !presented)
-        LOG_INFO("Vitox external present: frame {} image {} vkQueueSubmit={} timeline value={} counter right after submit={} other submits since acquire={} "
-                 "host present={}",
-            n, idx, vkr(r), value, counter_after, g.other_since_acquire, presented);
+    const auto present = [n, idx, r, value, counter_after, other = g.other_since_acquire] {
+        const bool presented = g_presenter->present(idx, g.variant == VitoxXpVariant::B_CpuWait ? 0 : value);
+        presented ? g.stats.presents_ok++ : g.stats.presents_failed++;
+        if (frame_logged(n) || !presented)
+            LOG_INFO("Vitox external present: frame {} image {} vkQueueSubmit={} timeline value={} counter right after submit={} other submits since acquire={} "
+                     "host present={}",
+                n, idx, vkr(r), value, counter_after, other, presented);
+    };
+    // DIAGNOSTIC (texdiag 65/75, also live): the present on the render thread, as before 0.5.0.92
+    if (vitox_cmd_thread_active() && !(vitox_texdiag_mode >= 60 && vitox_texdiag_mode % 10 == 5)) {
+        g_present_thread.post(idx, present);
+    } else {
+        g_present_thread.wait(~0u);
+        present();
+    }
 }

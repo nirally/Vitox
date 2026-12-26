@@ -4,18 +4,28 @@
 //   2. *FromApp variants (fileapifromapp.h)
 //   3. std::filesystem + fstream (the route Vita3K's io code actually uses)
 #include "common.h"
+#include "storage.h"
 
 #include <fileapifromapp.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
 #include <fstream>
 #include <system_error>
+#include <thread>
+#include <vector>
+
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Storage.h>
 
 namespace vitox {
-
+#if VITOX_USB_SELFTEST == 1
+int usb_selftest(const std::wstring &dir, const std::wstring &local); // usb_selftest.cpp
+#endif
 namespace {
 const char k_payload[] = "Vitox M1 filesystem probe payload 0123456789\n";
 constexpr DWORD k_payload_len = sizeof(k_payload) - 1;
@@ -164,6 +174,15 @@ void probe_fs(const std::wstring &local_state) {
     log_exists("DevFiles", L"D:\\DevelopmentFiles\\Vitox");
     set_status(&Status::fs_dev, probe_target("DevFiles", L"D:\\DevelopmentFiles\\Vitox"));
 
+#if VITOX_USB_SELFTEST == 1
+    std::thread([local_state] { // DIAGNOSTIC build only
+        winrt::init_apartment();
+        storage::refresh();
+        for (const storage::Drive &d : storage::drives())
+            usb_selftest(d.vitox() + L"\\.selftest", local_state);
+        winrt::uninit_apartment();
+    }).detach();
+#endif
     log_line(Log::Fs, "FS probe end");
 }
 

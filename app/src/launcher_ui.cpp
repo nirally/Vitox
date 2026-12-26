@@ -7,11 +7,13 @@
 //
 // 0.0.26.0: Settings is a menu of pages: Input (live controller view, button remap and stick dead zones for games),
 // Artwork (SteamGridDB API key + a per-game browser that replaces the card / background art) and About.
+#include "wic_file.h"
 #include "launcher_ui.h"
 #include "library_install.h" // 0.0.29.0: Settings > Library (show homebrew) + the "+" tile's USB installer
 #include "game_config.h"     // 0.0.30.0: the game menu (Menu on a library card)
 #include "steamgriddb.h"
 #include "firmware_setup.h" // 0.0.33.0: first-run firmware setup
+#include "storage.h" // 0.5.0.65: games on the console or on a USB drive
 #include "launcher_sound.h" // 0.2.0.74: UI sounds
 #include "ui_theme.h"       // 0.3.0.11: Konami-code orange theme
 #include "ds4_bridge.h"     // 0.3.1.0: Settings > DS4 Bridge
@@ -254,7 +256,7 @@ struct LauncherUi::Impl {
     uint64_t fws_ver = 0;
     bool fw_open = false;
     float fw_anim = 0;
-    bool fw_busy() const { return fw_open && (fws.phase == firmware::Phase::Scanning || fws.phase == firmware::Phase::Copying || fws.phase == firmware::Phase::Installing); }
+    bool fw_busy() const { return fw_open && (fws.phase == firmware::Phase::Scanning || fws.phase == firmware::Phase::Downloading || fws.phase == firmware::Phase::Copying || fws.phase == firmware::Phase::Installing); }
     // 0.3.0.11: the Konami code, fed with the newly pressed buttons of each frame; true on the frame it completes
     int konami_pos = 0;
     bool konami(uint32_t edge) {
@@ -277,16 +279,27 @@ struct LauncherUi::Impl {
 
     void fw_buttons(uint32_t edge) {
         using firmware::Phase;
-        if (fw_busy())
+        if (fw_busy()) {
+            if (fws.phase == Phase::Downloading && (edge & kB))
+                fw->cancel();
             return;
+        }
         if (edge & kA) {
             if (fws.phase == Phase::Done)
-                fw_open = false;
+                fw_close();
             else
-                fw->start();
+                fw->start_download(); // 0.5.0.64: from Sony's servers; X = the .PUP files on a USB drive
+        } else if ((edge & kX) && fws.phase != Phase::Done) {
+            fw->start();
         } else if (edge & kB) {
-            fw_open = false; // skipped: shown again at the next start
+            fw_close(); // skipped: shown again at the next start
         }
+    }
+    void fw_close() {
+        fw_open = false;
+        armed = false;
+        if (!storage::chosen())
+            st_show(true, true); // step 2 of the first start
     }
     void fw_update(float dt) {
         if (!fw_open || !fw)
@@ -305,10 +318,10 @@ struct LauncherUi::Impl {
         const float x0 = 260, x1 = 1660, y0 = 110 + (1 - t) * 30, y1 = 940 + (1 - t) * 30;
         fill_gradient_round(x0, y0, x1, y1, 34, rgba(0x2A1458, 0.98f * ma), rgba(0x170A30, 0.98f * ma));
         stroke_round(x0, y0, x1, y1, 34, rgba(0xC9A2FF, 0.5f * ma), 1.5f);
-        text(L"WELCOME TO VITOX", x0 + 48, y0 + 34, 16, DWRITE_FONT_WEIGHT_BOLD, rgba(0xB07CFF, ma), 600, 5);
-        text(L"Install the PS Vita firmware", x0 + 48, y0 + 62, 36, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ma), 1100);
-        text(L"Vitox needs these three firmware files to run games correctly. Copy the .PUP files to a USB drive, connect it to the "
-             L"console and press A.",
+        text(storage::chosen() ? L"FIRST SETUP" : L"FIRST SETUP  ·  STEP 1 OF 2", x0 + 48, y0 + 34, 16, DWRITE_FONT_WEIGHT_BOLD, rgba(0xB07CFF, ma), 600, 5);
+        text(L"Welcome to Vitox", x0 + 48, y0 + 62, 36, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ma), 1100);
+        text(L"To run games, Vitox needs three PS Vita firmware files. Press A to download them from Sony's official update servers "
+             L"(about 320 MB), or press X to use .PUP files from a USB drive.",
             x0 + 48, y0 + 120, 21, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xCDB8F5, ma), 1300, 0, true);
         float ry = y0 + 200;
         for (int i = 0; i < firmware::kPackages; ++i, ry += 112) {
@@ -318,7 +331,10 @@ struct LauncherUi::Impl {
             glyph_badge(x0 + 92, ry + 48, 24, have ? L"✓" : std::to_wstring(i + 1), have ? 0x3E9A4F : 0x6B2FE6, ma);
             text(p.name, x0 + 140, ry + 16, 26, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ma), 900);
             text(p.detail, x0 + 140, ry + 54, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, ma), 1000);
-            const std::wstring st = have ? L"READY" : L"NEEDED";
+            const bool loading = fws.phase == Phase::Downloading;
+            std::wstring st = have ? L"READY" : loading ? L"WAITING" : L"NEEDED";
+            if (loading && !have && fws.active == i)
+                st = std::to_wstring(fws.got[i] * 100 / p.size) + L"%";
             text(st, x1 - 80 - measure(st, 17, DWRITE_FONT_WEIGHT_BOLD, 3), ry + 36, 17, DWRITE_FONT_WEIGHT_BOLD, rgba(have ? 0x8FE3A0 : 0xF2C46B, ma), 300, 3);
         }
         const float my = ry + 30;
@@ -330,11 +346,371 @@ struct LauncherUi::Impl {
                 swprintf_s(pct, L"  %d%%", fws.total_bytes ? static_cast<int>(fws.done_bytes * 100 / fws.total_bytes) : 0);
                 m += L"  " + fws.current + pct;
             }
+            if (fws.phase == Phase::Downloading) {
+                if (fws.cancelling)
+                    m = L"Cancelling…";
+                else if (fws.total_bytes) {
+                    wchar_t b[96];
+                    swprintf_s(b, L"   %llu of %llu MB  ·  %.1f MB/s", fws.done_bytes / 1000000, fws.total_bytes / 1000000, fws.bytes_per_s / 1e6);
+                    m += b;
+                }
+                const float bx0 = x0 + 120, bx1 = x1 - 48, by = my + 54;
+                const float f = fws.total_bytes ? static_cast<float>(static_cast<double>(fws.done_bytes) / static_cast<double>(fws.total_bytes)) : 0;
+                fill_gradient_round(bx0, by, bx1, by + 12, 6, rgba(0x3A2466, ma), rgba(0x3A2466, ma));
+                if (f > 0)
+                    fill_gradient_round(bx0, by, bx0 + std::max(12.0f, (bx1 - bx0) * std::min(f, 1.0f)), by + 12, 6, rgba(0x9B5CFF, ma), rgba(0x6B2FE6, ma));
+            }
             text(m, x0 + 120, my + 8, 22, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xEADFFF, ma), 1300);
         } else if (!fws.message.empty()) {
             text(fws.message, x0 + 48, my + 8, 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(fws.phase == Phase::Done ? 0x8FE3A0 : 0xF2C46B, ma), 1300, 0, true);
         }
     }
+    // ---- 0.5.0.65 (user request): where games are installed (first start, first start after the update, Settings), and
+    //      moving the games that are already installed to the place that was chosen ----
+    bool st_open = false, st_first = false, st_steps = false; // st_first: asked by Vitox (not opened from Settings)
+    bool st_wait = false; // the choice opens after the first library scan
+    float st_anim = 0;
+    int st_sel = 0; // 0 = the console, 1.. = the USB drives
+    std::vector<storage::Drive> st_drives;
+    std::wstring st_bad; // 0.6.0.7: a connected drive the console cannot read
+    uint64_t st_console_free = 0;
+    std::wstring st_error;
+    std::thread st_thread;
+    std::atomic<int> st_state{ 0 }; // 0 idle, 1 checking the drive, 2 checked (taken by st_update)
+    std::wstring st_result;
+    storage::Drive st_pick;
+    std::unique_ptr<storage::Mover> mv;
+    storage::MoveSnapshot mvs;
+    uint64_t mv_ver = 0;
+    bool mv_open = false;
+    int mv_sel = 0;
+    float mv_anim = 0, mv_scroll = 0;
+    bool drive_warned = false;
+
+    void st_show(bool first, bool steps) {
+        st_open = true;
+        st_first = first;
+        st_steps = steps;
+        st_anim = 0;
+        st_error.clear();
+        st_drives = storage::drives();
+        st_bad = storage::unreadable();
+        st_sel = 0;
+        storage::Drive d;
+        if (storage::chosen_drive(d))
+            for (size_t i = 0; i < st_drives.size(); ++i)
+                if (st_drives[i].serial == d.serial)
+                    st_sel = static_cast<int>(i) + 1;
+        storage::free_space(kDevRoot, st_console_free);
+        armed = false;
+        log_line(Log::Lifecycle, "launcher ui: game storage choice opened (%s, %u USB drive(s), now %s)", first ? "asked" : "settings",
+            static_cast<unsigned>(st_drives.size()), storage::chosen() ? narrow(storage::setting_text()).c_str() : "not chosen");
+    }
+    void st_buttons(uint32_t edge) {
+        if (st_state != 0)
+            return;
+        if (edge & kB) {
+            st_open = false; // first start: nothing saved, asked again at the next start
+            armed = false;
+        } else if (edge & kA) {
+            if (st_sel == 0) {
+                storage::set_console();
+                st_finish(false);
+            } else if (st_sel <= static_cast<int>(st_drives.size())) {
+                st_error.clear();
+                st_pick = st_drives[static_cast<size_t>(st_sel) - 1];
+                st_state = 1;
+                if (st_thread.joinable())
+                    st_thread.join();
+                st_thread = std::thread([this] {
+                    st_result = storage::prepare(st_pick); // writes a small test file: a slow drive must not stop the UI
+                    st_state = 2;
+                });
+            }
+        }
+    }
+    void st_move(int dy) {
+        if (st_state == 0 && dy)
+            st_sel = std::clamp(st_sel + dy, 0, static_cast<int>(st_drives.size()));
+    }
+    void st_finish(bool usb) {
+        library_save();
+        st_open = false;
+        armed = false;
+        drive_warned = true;
+        // games on the other side: offer to move them
+        std::vector<storage::MoveItem> items;
+        storage::Drive drive = st_pick;
+        for (const VitoxAppInfo &f : all_found) {
+            if (strcmp(f.app_root, usb ? "app-staging" : "usb") != 0)
+                continue;
+#if VITOX_USB_SIM || VITOX_USB_SELFTEST
+            if (strncmp(f.title_id, "PCSX", 4) != 0) // DIAGNOSTIC build: only the test app may be moved, never a real game
+                continue;
+#endif
+            if (!usb) { // back to the console: the games of one drive
+                bool same = false;
+                for (const storage::Drive &d : st_drives)
+                    if (_wcsnicmp(f.dir, d.root.c_str(), d.root.size()) == 0 && (items.empty() || drive.root == d.root))
+                        drive = d, same = true;
+                if (!same)
+                    continue;
+            }
+            storage::MoveItem i;
+            i.title_id = f.title_id;
+            i.title = widen(f.title[0] ? f.title : f.title_id);
+            for (wchar_t &ch : i.title)
+                if (ch == L'\n' || ch == L'\r')
+                    ch = L' ';
+            i.from = f.dir;
+            items.push_back(std::move(i));
+        }
+        if (items.empty()) {
+            show_toast(usb ? L"New games will be installed on " + st_pick.name : std::wstring(L"New games will be installed on the Xbox"));
+            return;
+        }
+        log_line(Log::Lifecycle, "launcher ui: offering to move %u game(s) to %s", static_cast<unsigned>(items.size()), usb ? "USB" : "the console");
+        mv = std::make_unique<storage::Mover>(kDevRoot, usb, drive, std::move(items));
+        mv_open = true;
+        mv_anim = mv_scroll = 0;
+        mv_sel = 0;
+        mv_ver = 0;
+        mvs = storage::MoveSnapshot{};
+    }
+    unsigned mv_count() const {
+        return static_cast<unsigned>(std::count_if(mvs.items.begin(), mvs.items.end(), [](const storage::MoveItem &i) { return i.selected; }));
+    }
+    uint64_t mv_bytes() const {
+        uint64_t n = 0;
+        for (const storage::MoveItem &i : mvs.items)
+            n += i.selected ? i.bytes : 0;
+        return n;
+    }
+    uint64_t mv_free() const {
+        if (!mv->to_usb())
+            return st_console_free;
+        for (const storage::Drive &d : storage::drives())
+            if (d.serial == mv->drive().serial)
+                return d.free_bytes;
+        return 0;
+    }
+    bool mv_fits() const { return mv_bytes() + (64ull << 20) <= mv_free(); }
+    bool mv_busy() const { return mv_open && mv && mv->busy(); }
+    void mv_close() {
+        const unsigned moved = mvs.moved;
+        const bool to_usb = mv->to_usb();
+        const std::wstring name = mv->drive().name;
+        mv_open = false;
+        armed = false;
+        mv.reset();
+        stop_scan();
+        start_scan();
+        next_scan = Clock::now() + std::chrono::seconds(4);
+        if (moved) {
+            wchar_t b[64];
+            swprintf_s(b, L"%u game%s moved to ", moved, moved == 1 ? L"" : L"s");
+            show_toast(b + (to_usb ? name : std::wstring(L"the Xbox")));
+        }
+    }
+    void mv_buttons(uint32_t edge) {
+        using storage::MovePhase;
+        if (mvs.phase == MovePhase::Moving) {
+            if (edge & kB)
+                mv->cancel();
+        } else if (mvs.phase == MovePhase::Done) {
+            if (edge & (kA | kB))
+                mv_close();
+        } else if (edge & kB) {
+            mv_close();
+        } else if (edge & kX) {
+            mv->toggle(static_cast<size_t>(mv_sel));
+        } else if ((edge & kA) && mvs.phase == MovePhase::Ready && mv_count() && mv_fits()) {
+            stop_scan(); // no library scan reads a folder while it is moved
+            mv->start();
+        }
+    }
+    void mv_move(int dy) {
+        if (dy && !mvs.items.empty())
+            mv_sel = std::clamp(mv_sel + dy, 0, static_cast<int>(mvs.items.size()) - 1);
+    }
+    void st_update(float dt) {
+        if (st_open) {
+            st_anim = std::min(1.0f, st_anim + dt / 0.25f);
+            if (st_state == 0) { // a drive may be connected or removed while the choice is open
+                std::vector<storage::Drive> now = storage::drives();
+                if (now.size() != st_drives.size())
+                    st_error.clear();
+                st_drives = std::move(now);
+                st_bad = storage::unreadable();
+                st_sel = std::clamp(st_sel, 0, static_cast<int>(st_drives.size()));
+            } else if (st_state == 2) {
+                st_thread.join();
+                st_state = 0;
+                if (st_result.empty()) {
+                    storage::set_usb(st_pick);
+                    st_finish(true);
+                } else {
+                    st_error = st_result;
+                }
+            }
+        }
+        if (mv_open && mv) {
+            mv_anim = std::min(1.0f, mv_anim + dt / 0.25f);
+            if (mv->poll(mv_ver, mvs))
+                mv_ver = mvs.version;
+            const float row = 84, visible = 5;
+            const int at = mvs.phase == storage::MovePhase::Moving && mvs.active >= 0 ? mvs.active : mv_sel;
+            const float want = std::clamp(at * row - (visible - 1) * row * 0.5f, 0.0f, std::max(0.0f, (static_cast<float>(mvs.items.size()) - visible) * row));
+            mv_scroll = approach(mv_scroll, want, dt, 14);
+        }
+    }
+
+    // the frame both dialogs share; returns the top edge
+    float st_panel(float t, float ma, const wchar_t *kicker, const std::wstring &title) {
+        brush->SetColor(rgba(0x05010C, 0.80f * ma));
+        dc->FillRectangle(R(0, 0, 1920, 1080), brush.get());
+        const float y0 = 110 + (1 - t) * 30, y1 = 940 + (1 - t) * 30;
+        fill_gradient_round(260, y0, 1660, y1, 34, rgba(0x2A1458, 0.98f * ma), rgba(0x170A30, 0.98f * ma));
+        stroke_round(260, y0, 1660, y1, 34, rgba(0xC9A2FF, 0.5f * ma), 1.5f);
+        text(kicker, 308, y0 + 34, 16, DWRITE_FONT_WEIGHT_BOLD, rgba(0xB07CFF, ma), 600, 5);
+        text(title, 308, y0 + 62, 36, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ma), 1300);
+        return y0;
+    }
+    void draw_storage_modal(float a) {
+        if (!st_open)
+            return;
+        const float t = ease_out(st_anim), ma = a * t;
+        const float x0 = 260, x1 = 1660;
+        const float y0 = st_panel(t, ma, st_steps ? L"FIRST SETUP  ·  STEP 2 OF 2" : st_first ? L"NEW IN VITOX" : L"GAME STORAGE", L"Where should games be installed?");
+        const float y1 = y0 + 830;
+        text(L"Games on a USB drive are played straight from it and take no space on the Xbox. Saves always stay on the Xbox. "
+             L"You can change this later in Settings > Library.",
+            x0 + 48, y0 + 120, 21, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xCDB8F5, ma), 1300, 0, true);
+        const int rows = 1 + std::max<int>(1, static_cast<int>(st_drives.size()));
+        storage::Drive cur;
+        const bool have_cur = storage::chosen_drive(cur);
+        const int first = std::clamp(st_sel - 3, 0, std::max(0, rows - 4)); // four rows fit
+        float ry = y0 + 214;
+        for (int i = first; i < std::min(rows, first + 4); ++i, ry += 122) {
+            const bool none = i > 0 && st_drives.empty();
+            const float ra = none ? ma * 0.6f : ma;
+            row_frame(x0 + 40, ry, x1 - 40, ry + 106, i == st_sel, ma, 22);
+            glyph_badge(x0 + 96, ry + 53, 26, std::to_wstring(i + 1), i == 0 ? 0x3E9A4F : 0x6B2FE6, ra);
+            const std::wstring name = i == 0 ? L"This Xbox" : none ? (st_bad.empty() ? std::wstring(L"USB drive") : st_bad) : st_drives[static_cast<size_t>(i) - 1].name;
+            std::wstring desc;
+            bool now = storage::chosen() && !storage::usb() && i == 0;
+            if (i == 0) {
+                desc = L"The console's DevelopmentFiles storage  ·  " + install::format_bytes(st_console_free) + L" free";
+            } else if (none && !st_bad.empty()) {
+                desc = L"Found, but the Xbox cannot read it. Check it on a PC: it must be formatted as NTFS or exFAT.";
+            } else if (none) {
+                desc = L"Not connected. Connect a USB drive and it appears here.";
+            } else {
+                const storage::Drive &d = st_drives[static_cast<size_t>(i) - 1];
+                desc = install::format_bytes(d.free_bytes) + L" free of " + install::format_bytes(d.total_bytes) + (d.file_system.empty() ? L"" : L"  ·  " + d.file_system);
+                if (d.file_system.rfind(L"FAT", 0) == 0)
+                    desc += L"  ·  files over 4 GB do not fit on this drive's format";
+                now = have_cur && d.serial == cur.serial;
+            }
+            text(name, x0 + 148, ry + 20, 27, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ra), 860);
+            text(desc, x0 + 148, ry + 60, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, ra), 1000);
+            if (now)
+                pill(L"In use now", x1 - 66, ry + 53, ma, 0x3E9A4F, 0.35f, 0xCFF5D6, L"Segoe UI", 19);
+        }
+        const float my = y1 - 104;
+        if (st_state != 0) {
+            spinner(x0 + 72, my + 18, 16, ma);
+            text(L"Checking the USB drive…", x0 + 108, my + 4, 22, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xEADFFF, ma), 1200);
+        } else if (!st_error.empty()) {
+            text(st_error, x0 + 48, my, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFF9AA8, ma), 1300, 0, true);
+        } else {
+            text(L"On a USB drive Vitox only uses its own folder, “Vitox”. Your other files are not changed. Homebrew apps stay on the Xbox.", x0 + 48, my, 19,
+                DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, ma), 1300, 0, true);
+        }
+    }
+    void draw_move_modal(float a) {
+        if (!mv_open || !mv)
+            return;
+        using storage::MovePhase;
+        const float t = ease_out(mv_anim), ma = a * t;
+        const std::wstring target = mv->to_usb() ? mv->drive().name : std::wstring(L"the Xbox");
+        std::wstring title = L"Move your games to " + target + L"?";
+        if (mvs.phase == MovePhase::Moving)
+            title = mvs.cancelling ? std::wstring(L"Cancelling…") : L"Moving to " + target + L"…";
+        else if (mvs.phase == MovePhase::Done)
+            title = mvs.failed == 0 ? L"Your games were moved" : mvs.cancelled ? L"Moving was cancelled" : L"Some games were not moved";
+        const float x0 = 260, x1 = 1660, y0 = st_panel(t, ma, L"MOVE GAMES", title), y1 = y0 + 830;
+        const float lx0 = x0 + 40, lx1 = x1 - 40;
+        if (mvs.phase == MovePhase::Moving) {
+            const double f = mvs.total_bytes ? std::min(1.0, static_cast<double>(mvs.done_bytes) / static_cast<double>(mvs.total_bytes)) : 0.0;
+            const float y = y0 + 126;
+            fill_round(lx0, y, lx1, y + 22, 11, rgba(0x0E061E, ma));
+            if (f > 0.002)
+                fill_gradient_round(lx0, y, lx0 + static_cast<float>((lx1 - lx0) * f), y + 22, 11, rgba(0x9D5CFF, ma), rgba(0xE2C8FF, ma), false);
+            stroke_round(lx0, y, lx1, y + 22, 11, rgba(0xC9A2FF, 0.5f * ma), 1.2f);
+            wchar_t pct[96];
+            swprintf_s(pct, L"%.0f%%   copied and checked", f * 100.0);
+            text(pct, lx0, y + 32, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xEADFFF, ma), 500);
+            text(mvs.current, lx0 + 520, y + 36, 17, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, ma), lx1 - lx0 - 520, 0, false, L"Consolas");
+        } else {
+            text(mvs.phase == MovePhase::Done ? (mvs.failed ? L"A game that was not moved is still complete where it was." : L"You can start them from the library as before.")
+                                              : L"Each game is copied and checked first; only then is the old copy deleted. Your saves are not touched.",
+                x0 + 48, y0 + 124, 21, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xCDB8F5, ma), 1300, 0, true);
+        }
+        const float ly0 = y0 + 208, ly1 = ly0 + 5 * 84;
+        dc->PushAxisAlignedClip(R(lx0 - 10, ly0 - 10, lx1 + 10, ly1), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (int i = 0; i < static_cast<int>(mvs.items.size()); ++i) {
+            const float ry = ly0 + i * 84.0f - mv_scroll;
+            if (ry + 84 < ly0 - 10 || ry > ly1)
+                continue;
+            const storage::MoveItem &it = mvs.items[static_cast<size_t>(i)];
+            const bool choosing = mvs.phase <= MovePhase::Ready, active = mvs.phase == MovePhase::Moving && i == mvs.active;
+            const float ra = it.selected ? ma : ma * 0.55f;
+            row_frame(lx0, ry, lx1, ry + 74, choosing ? i == mv_sel : active, ma, 20);
+            if (active)
+                spinner(lx0 + 46, ry + 37, 15, ma);
+            else if (it.done)
+                glyph_badge(lx0 + 46, ry + 37, 17, it.ok ? L"✓" : L"!", it.ok ? 0x3E9A4F : 0xB23A48, ma, 18);
+            else if (it.selected)
+                glyph_badge(lx0 + 46, ry + 37, 17, L"✓", 0x6B2FE6, ma, 18);
+            else
+                stroke_round(lx0 + 29, ry + 20, lx0 + 63, ry + 54, 17, rgba(0xB48CFF, 0.5f * ma), 2);
+            const std::wstring sub = it.done ? it.result : active ? std::wstring(L"Moving…") : widen(it.title_id);
+            text(it.title, lx0 + 92, ry + 9, 24, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ra), 920);
+            text(sub, lx0 + 92, ry + 43, 17, DWRITE_FONT_WEIGHT_NORMAL, rgba(it.done && !it.ok ? 0xFF9AA8 : 0xB9A6E0, ra), 960);
+            pill(it.bytes ? install::format_bytes(it.bytes) : std::wstring(L"…"), lx1 - 24, ry + 37, ra, 0x3A1B70, 0.6f, 0xEADFFF, L"Segoe UI", 19);
+        }
+        dc->PopAxisAlignedClip();
+        std::wstring m;
+        uint32_t mc = 0xB9A6E0;
+        if (mvs.phase == MovePhase::Measuring) {
+            m = L"Measuring the games…";
+        } else if (mvs.phase == MovePhase::Ready) {
+            wchar_t b[64];
+            swprintf_s(b, L"%u of %u selected  ·  ", mv_count(), static_cast<unsigned>(mvs.items.size()));
+            m = b + install::format_bytes(mv_bytes()) + L"  ·  " + install::format_bytes(mv_free()) + L" free on " + target;
+            if (!mv_fits())
+                m += L"  ·  not enough space: leave out some games", mc = 0xFF9AA8;
+        } else if (mvs.phase == MovePhase::Moving) {
+            m = L"Do not remove the USB drive or turn off the Xbox.";
+        } else {
+            wchar_t b[96];
+            swprintf_s(b, L"%u moved  ·  %u not moved", mvs.moved, mvs.failed);
+            m = b, mc = mvs.failed ? 0xF2C46B : 0x8FE3A0;
+        }
+        text(m, x0 + 48, y1 - 76, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(mc, ma), 1300);
+    }
+    // where an app is, for the user
+    static std::wstring where_text(const VitoxAppInfo &a) {
+        if (strcmp(a.app_root, "usb") == 0) {
+            for (const storage::Drive &d : storage::drives())
+                if (_wcsnicmp(a.dir, d.root.c_str(), d.root.size()) == 0)
+                    return d.name;
+            return L"USB drive";
+        }
+        return L"Xbox storage";
+    }
+
     // ---- 0.0.30.0 the game menu (Menu on a library card): per-game settings + uninstall ----
     bool gm_open = false;
     int gm_row = 0;
@@ -351,7 +727,7 @@ struct LauncherUi::Impl {
     bool gm_shared = false;
     static constexpr int kGmRows = 7; // resolution, async, pre-warm, overlay, frame rate (0.2.0.46), reset, uninstall
     // ---- 0.1.1.0 Settings > Library: the USB install folder (row 1) and its folder picker ----
-    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Install Folder, 2 = Launcher Sounds (0.3.0.0)
+    int lib_row = 0; // 0 = Show Homebrew, 1 = USB Archive Folder, 2 = Launcher Sounds (0.3.0.0), 3 = Game Storage (0.5.0.65)
     bool fp_open = false;
     float fp_anim = 0;
     std::unique_ptr<install::FolderBrowser> fp;
@@ -428,6 +804,8 @@ struct LauncherUi::Impl {
         art_end();
         if (gm_thread.joinable())
             gm_thread.join();
+        if (st_thread.joinable())
+            st_thread.join();
     }
 
     // ================================================================ devices
@@ -437,9 +815,11 @@ struct LauncherUi::Impl {
         W = static_cast<uint32_t>(std::max(1.0f, b.Width * dpi / 96.0f));
         H = static_cast<uint32_t>(std::max(1.0f, b.Height * dpi / 96.0f));
         k = H / 1080.0f;
-        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        // Xbox One family: D3D11 tops out at FL 10_1 even for Game-type apps, so accept 10_x (background shader is SM 4.0).
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+        D3D_FEATURE_LEVEL got_level{};
         HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-            d3d.put(), nullptr, ctx.put());
+            d3d.put(), &got_level, ctx.put());
         com_ptr<IDXGIFactory2> factory;
         if (SUCCEEDED(hr)) {
             com_ptr<IDXGIAdapter> adapter;
@@ -502,7 +882,7 @@ struct LauncherUi::Impl {
             warm_up();
             art_start();
         }
-        log_line(Log::Lifecycle, "launcher ui: init %ux%u dpi=%.0f (D3D11 background shader + Direct2D) hr=0x%08lX", W, H, dpi, static_cast<unsigned long>(hr));
+        log_line(Log::Lifecycle, "launcher ui: init %ux%u dpi=%.0f (D3D11 FL 0x%04X background shader + Direct2D) hr=0x%08lX", W, H, dpi, static_cast<unsigned>(got_level), static_cast<unsigned long>(hr));
         ok = SUCCEEDED(hr);
         return ok;
     }
@@ -550,6 +930,9 @@ struct LauncherUi::Impl {
         if (scan_thread.joinable())
             scan_thread.join();
         scan_thread = std::thread([this] {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            storage::refresh(); // 0.5.0.65: which USB drives are connected, before looking for games on them
+            winrt::uninit_apartment();
             std::vector<VitoxAppInfo> found(256);
             const unsigned n = vitox_launcher_discover(kDevRoot, found.data(), static_cast<unsigned>(found.size()));
             found.resize(std::min<unsigned>(n, 256));
@@ -581,6 +964,11 @@ struct LauncherUi::Impl {
         scanned_once = true;
         all_found = std::move(found);
         apply_library(first, preselect);
+        storage::Drive d;
+        if (first && !drive_warned && storage::usb() && !storage::chosen_drive(d)) {
+            drive_warned = true; // once per start of the app
+            show_toast(L"The USB drive with your games is not connected");
+        }
     }
 
     // 0.0.29.0: `apps` = the last scan minus what Settings > Library hides (homebrew); called by a scan and by the toggle
@@ -681,7 +1069,7 @@ struct LauncherUi::Impl {
         com_ptr<IWICBitmapDecoder> dec;
         com_ptr<IWICBitmapFrameDecode> frame;
         com_ptr<IWICFormatConverter> conv;
-        if (FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, dec.put())) || FAILED(dec->GetFrame(0, frame.put())))
+        if (FAILED(vitox::wic_open_file(f, path, dec.put())) || FAILED(dec->GetFrame(0, frame.put())))
             return out;
         com_ptr<IWICBitmapSource> src = frame;
         UINT fw = 0, fh = 0;
@@ -864,10 +1252,24 @@ struct LauncherUi::Impl {
             l->GetMetrics(&m);
         return m.widthIncludingTrailingWhitespace;
     }
+    // 0.6.0.5: "Press A" / "press X" inside a sentence, with the DS4's button names (the launcher's X is Square there)
+    static void ds4_words(std::wstring &s) {
+        for (size_t at = 0; (at = s.find(L"ress ", at)) != std::wstring::npos; at += 5) {
+            const size_t b = at + 5;
+            if (b >= s.size() || (b + 1 < s.size() && iswalnum(s[b + 1])))
+                continue;
+            const wchar_t *n = s[b] == L'A' ? L"Cross" : s[b] == L'B' ? L"Circle" : s[b] == L'X' ? L"Square" : s[b] == L'Y' ? L"Triangle" : nullptr;
+            if (n)
+                s.replace(b, 1, n);
+        }
+    }
     // draws text with its top-left at (x, y); returns the drawn width
     float text(const std::wstring &s, float x, float y, float size, DWRITE_FONT_WEIGHT weight, D2D1_COLOR_F color, float max_w = 1800, float spacing = 0,
         bool wrap = false, const wchar_t *family = L"Segoe UI") {
-        IDWriteTextLayout *l = layout(s, size * k, weight, max_w * k, spacing * k, wrap, family);
+        std::wstring t; // 0.6.0.5
+        if (s.size() > 6 && host_pad_ds4_glyphs() && s.find(L"ress ") != std::wstring::npos)
+            ds4_words(t = s);
+        IDWriteTextLayout *l = layout(t.empty() ? s : t, size * k, weight, max_w * k, spacing * k, wrap, family);
         if (!l)
             return 0;
         brush->SetColor(color);
@@ -1011,6 +1413,14 @@ struct LauncherUi::Impl {
     void move(int dx, int dy) {
         if (fw_open)
             return;
+        if (st_open) {
+            st_move(dy);
+            return;
+        }
+        if (mv_open) {
+            mv_move(dy);
+            return;
+        }
         if (inst_open) {
             install_move(dy);
             return;
@@ -1082,7 +1492,7 @@ struct LauncherUi::Impl {
             break;
         case Page::Library:
             if (dy)
-                lib_row = std::clamp(lib_row + dy, 0, 2);
+                lib_row = std::clamp(lib_row + dy, 0, 3);
             else if (dx && lib_row == 0)
                 library_set(dx > 0); // right = ON, left = OFF
             else if (dx && lib_row == 2)
@@ -1204,6 +1614,14 @@ struct LauncherUi::Impl {
             fw_buttons(edge);
             return false;
         }
+        if (st_open) {
+            st_buttons(edge);
+            return false;
+        }
+        if (mv_open) {
+            mv_buttons(edge);
+            return false;
+        }
         if (inst_open) {
             install_buttons(edge);
             return false;
@@ -1315,6 +1733,8 @@ struct LauncherUi::Impl {
                         library_set(!library_show_homebrew());
                     else if (lib_row == 2)
                         sounds_set(!library_ui_sounds());
+                    else if (lib_row == 3)
+                        st_show(false, false);
                     else
                         fp_open_picker();
                 } else if (page == Page::Shaders) {
@@ -2568,7 +2988,7 @@ struct LauncherUi::Impl {
         else
             text(L"A", bx + 37, by + 21, 21, DWRITE_FONT_WEIGHT_BOLD, rgba(0x6B2FE6, da));
         text(L"Start", bx + 80, by + 15, 31, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, da));
-        text(widen(s.info.app_root) + L"  /  " + widen(s.info.folder), bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 900);
+        text(where_text(s.info), bx + bw + 30, by + 22, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, da), 900);
     }
 
     // 0.0.29.0: the details area while the "+" tile is selected (also what an empty library shows)
@@ -2954,7 +3374,7 @@ struct LauncherUi::Impl {
                 sa && sp ? L"Async · Pre-warm" : sa ? L"Async" : sp ? L"Pre-warm" : L"OFF", L"◈" },
             { L"Performance Statistics Overlay", L"FPS, memory and CPU over the running game", stats_enabled() ? (stats_mode() == StatsMode::Full ? L"ON · Full" : L"ON · FPS") : L"OFF",
                 L"≡" },
-            { L"Library", L"Show or hide homebrew apps; choose the USB install folder", library_show_homebrew() ? L"Homebrew shown" : L"Homebrew hidden", L"▤" },
+            { L"Library", L"Game storage (Xbox or USB drive), homebrew apps, sounds", library_show_homebrew() ? L"Homebrew shown" : L"Homebrew hidden", L"▤" },
             { L"Artwork", L"Custom card and background art from SteamGridDB", sgdb_key.empty() ? L"No API key" : L"SteamGridDB", L"▣" },
             { L"About", L"The installed Vitox package (Package.Current)", version, L"i" },
         };
@@ -3418,15 +3838,15 @@ struct LauncherUi::Impl {
         const bool on = lib_force >= 0 ? lib_force == 1 : library_show_homebrew();
         const unsigned hb = shown_homebrew + hidden_homebrew;
         {
-            const float x0 = kLeft, x1 = 1770, y0 = 318, y1 = 430;
+            const float x0 = kLeft, x1 = 1770, y0 = 312, y1 = 402;
             row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 0, a, 26);
-            text(L"Show Homebrew Applications", x0 + 40, y0 + 22, 29, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
+            text(L"Show Homebrew Applications", x0 + 40, y0 + 11, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
             wchar_t desc[160];
             if (on)
                 swprintf_s(desc, L"Apps from the homebrew folder are listed with your games (%u homebrew app%s)", hb, hb == 1 ? L"" : L"s");
             else
                 swprintf_s(desc, L"Only games are listed: %u homebrew app%s hidden (nothing is deleted)", hb, hb == 1 ? L" is" : L"s are");
-            text(desc, x0 + 40, y0 + 66, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
+            text(desc, x0 + 40, y0 + 52, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
             const float sw = 104, sh = 52, sx = x1 - 60 - sw - 90, sy = (y0 + y1) / 2 - sh / 2;
             draw_switch(sx, sy, on, a, sw, sh);
             text(on ? L"ON" : L"OFF", sx + sw + 22, sy + 9, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(on ? 0xFFFFFF : 0x8F7DB8, a));
@@ -3434,12 +3854,12 @@ struct LauncherUi::Impl {
         {
             // 0.1.1.0: the USB install folder
             const std::wstring folder = library_install_folder();
-            const float x0 = kLeft, x1 = 1770, y0 = 446, y1 = 558;
+            const float x0 = kLeft, x1 = 1770, y0 = 414, y1 = 504;
             row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 1, a, 26);
-            text(L"USB Install Folder", x0 + 40, y0 + 22, 29, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1000);
+            text(L"USB Archive Folder", x0 + 40, y0 + 11, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1000);
             text(folder.empty() ? L"The installer searches every folder of the USB drive for .zip and .vpk archives"
                                 : L"The installer lists only the archives in this folder (on any USB drive), not its sub-folders",
-                x0 + 40, y0 + 66, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1000);
+                x0 + 40, y0 + 52, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1000);
             const std::wstring v = folder.empty() ? L"Whole drive" : folder;
             const wchar_t *vf = folder.empty() ? L"Segoe UI" : L"Consolas";
             const float vw = std::min(560.0f, measure(v, 24, DWRITE_FONT_WEIGHT_BOLD, 0, vf) + 40);
@@ -3450,18 +3870,32 @@ struct LauncherUi::Impl {
         {
             // 0.3.0.0: launcher UI sounds
             const bool son = library_ui_sounds();
-            const float x0 = kLeft, x1 = 1770, y0 = 574, y1 = 686;
+            const float x0 = kLeft, x1 = 1770, y0 = 516, y1 = 606;
             row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 2, a, 26);
-            text(L"Launcher Sounds", x0 + 40, y0 + 22, 29, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
+            text(L"Launcher Sounds", x0 + 40, y0 + 11, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1100);
             text(son ? L"Sounds play when you move between tiles, open Settings or a game's menu, and start a game"
                      : L"The launcher is silent (games keep their own sound)",
-                x0 + 40, y0 + 66, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
+                x0 + 40, y0 + 52, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, a), 1220);
             const float sw = 104, sh = 52, sx = x1 - 60 - sw - 90, sy = (y0 + y1) / 2 - sh / 2;
             draw_switch(sx, sy, son, a, sw, sh);
             text(son ? L"ON" : L"OFF", sx + sw + 22, sy + 9, 26, DWRITE_FONT_WEIGHT_BOLD, rgba(son ? 0xFFFFFF : 0x8F7DB8, a));
         }
-        text(L"INSTALLING GAMES AND DLC", kLeft, 724, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
-        draw_plus_tile(kLeft, 764, 150, a, false);
+        {
+            // 0.5.0.65: where games are installed
+            const float x0 = kLeft, x1 = 1770, y0 = 618, y1 = 708;
+            row_frame(x0, y0, x1, y1, zone == Zone::Content && lib_row == 3, a, 26);
+            storage::Drive d;
+            const bool on_usb = storage::usb(), here = storage::chosen_drive(d);
+            text(L"Game Storage", x0 + 40, y0 + 11, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, a), 1000);
+            text(!on_usb ? L"Games are installed on the console. Choose a USB drive to save space, and move your games to it"
+                    : here ? L"Games are installed on this USB drive and played from it (saves stay on the console)"
+                           : L"The USB drive chosen for games is not connected",
+                x0 + 40, y0 + 52, 19, DWRITE_FONT_WEIGHT_NORMAL, rgba(on_usb && !here ? 0xF2C46B : 0xB9A6E0, a), 1100);
+            pill(!on_usb ? std::wstring(L"This Xbox") : here ? d.name : std::wstring(L"USB drive"), x1 - 50, (y0 + y1) / 2, a, on_usb ? 0x8A4DFF : 0x3A1B70,
+                on_usb ? 0.30f : 0.45f, 0xEADFFF);
+        }
+        text(L"INSTALLING GAMES AND DLC", kLeft, 740, 15, DWRITE_FONT_WEIGHT_BOLD, rgba(0x8F7DB8, a), 600, 4);
+        draw_plus_tile(kLeft, 778, 140, a, false);
         const wchar_t *lines[4] = {
             L"Select the + tile at the end of the library, then choose a .zip or .vpk archive on a USB drive.",
             L"Games and homebrew appear in the library; updates merge into their game; DLC goes to the game's add-on content.",
@@ -3469,7 +3903,7 @@ struct LauncherUi::Impl {
             L"Decrypted dumps install as they are; NoNpDrm dumps are decrypted with their license (work.bin) while installing.",
         };
         for (int i = 0; i < 4; ++i) {
-            const float ly = 764.0f + i * 40.0f;
+            const float ly = 778.0f + i * 38.0f;
             glyph_badge(kLeft + 196, ly + 14, 14, i == 3 ? L"!" : L"i", 0x6A35E8, a, 16);
             text(lines[i], kLeft + 226, ly, 20, DWRITE_FONT_WEIGHT_NORMAL, rgba(i == 3 ? 0xEADFFF : 0xB9A6E0, a), 1400);
         }
@@ -3686,7 +4120,7 @@ struct LauncherUi::Impl {
                 else if (!is.space_ok)
                     sp = L"Not enough free space: needs " + install::format_bytes(is.need_bytes) + L", " + install::format_bytes(is.free_bytes) + L" free", sc = 0xFF9AA8;
                 else
-                    sp = L"Needs " + install::format_bytes(is.need_bytes) + L"  ·  " + install::format_bytes(is.free_bytes) + L" free on the console";
+                    sp = L"Needs " + install::format_bytes(is.need_bytes) + L"  ·  " + install::format_bytes(is.free_bytes) + L" free on " + (is.where.empty() ? std::wstring(L"the console") : is.where);
                 text(sp, lx0 + 8, y1 - 92, 21, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(sc, ma), 1300);
                 text(L"Saves are kept when a game is replaced or updated.", lx0 + 8, y1 - 58, 18, DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, ma), 1300);
             } else if (mode == 2) {
@@ -3779,7 +4213,7 @@ struct LauncherUi::Impl {
         chip(strcmp(gm_app.app_root, "homebrew") == 0 ? L"Homebrew" : L"Game", 0x5B2BB8, 0.30f, 0xD9C9FF);
         if (gm_app.app_ver[0])
             chip(L"v" + widen(gm_app.app_ver), 0x3A1B70, 0.45f, 0xC9B8EE);
-        text(widen(gm_app.app_root) + L"  /  " + widen(gm_app.folder) + L"   ·   " + gm_size_text() + L" on this console", tx, ay + 128, 18,
+        text(where_text(gm_app) + L"   ·   " + gm_size_text(), tx, ay + 128, 18,
             DWRITE_FONT_WEIGHT_NORMAL, rgba(0x8F7DB8, ma), x1 - tx - 44);
         const float lx0 = x0 + 44, lx1 = x1 - 44, ly = y0 + 236;
         if (gm_confirm || gm_state != 0) {
@@ -3795,7 +4229,7 @@ struct LauncherUi::Impl {
             }
             text(L"Uninstall " + gm_title + L"?", lx0 + 40, ly + 36, 32, DWRITE_FONT_WEIGHT_SEMI_BOLD, rgba(0xFFFFFF, ma), lx1 - lx0 - 80);
             const std::wstring what = hb ? L"Removes the app (" + gm_size_text() + L") from this console."
-                                         : L"Removes the game (" + gm_size_text() + L"), its add-on content (DLC) and its license from this console.";
+                                         : L"Removes the game (" + gm_size_text() + L"), its add-on content (DLC) and its license from " + (strcmp(gm_app.app_root, "usb") == 0 ? L"the USB drive." : L"this console.");
             text(what, lx0 + 40, ly + 96, 21, DWRITE_FONT_WEIGHT_NORMAL, rgba(0xEADFFF, ma), lx1 - lx0 - 80, 0, true);
             text(L"Your custom artwork and this game's own settings are removed too. Save data is kept unless you choose to delete it.", lx0 + 40, ly + 160, 19,
                 DWRITE_FONT_WEIGHT_NORMAL, rgba(0xB9A6E0, ma), lx1 - lx0 - 80, 0, true);
@@ -4361,11 +4795,36 @@ struct LauncherUi::Impl {
             right = L"Enter saves  ·  the keyboard's close button keeps what you typed";
         } else if (fw_open) {
             if (!fw_busy()) {
-                x += button_hint(x, y, L"A", fws.phase == firmware::Phase::Done ? L"Continue" : L"Install from USB", 0x3E9A4F, a);
-                if (fws.phase != firmware::Phase::Done)
+                x += button_hint(x, y, L"A", fws.phase == firmware::Phase::Done ? L"Continue" : L"Download from Sony", 0x3E9A4F, a);
+                if (fws.phase != firmware::Phase::Done) {
+                    x += button_hint(x, y, L"X", L"Install from USB", 0x2F6FD0, a);
                     x += button_hint(x, y, L"B", L"Skip for now", 0xB23A48, a);
+                }
+            } else if (fws.phase == firmware::Phase::Downloading && !fws.cancelling) {
+                x += button_hint(x, y, L"B", L"Cancel download", 0xB23A48, a);
             }
-            right = L"Files are recognised by their contents, any name or folder on the drive";
+            right = L"Every file is verified before it is installed";
+        } else if (st_open) {
+            if (st_state == 0) {
+                x += button_hint(x, y, L"▲▼", L"Select", 0x4B2E8F, a);
+                if (st_sel <= static_cast<int>(st_drives.size()))
+                    x += button_hint(x, y, L"A", L"Use this", 0x3E9A4F, a);
+                x += button_hint(x, y, L"B", st_first ? L"Decide later" : L"Close", 0xB23A48, a);
+            }
+        } else if (mv_open) {
+            using storage::MovePhase;
+            if (mvs.phase == MovePhase::Moving) {
+                if (!mvs.cancelling)
+                    x += button_hint(x, y, L"B", L"Cancel", 0xB23A48, a);
+            } else if (mvs.phase == MovePhase::Done) {
+                x += button_hint(x, y, L"A", L"Continue", 0x3E9A4F, a);
+            } else {
+                x += button_hint(x, y, L"▲▼", L"Select", 0x4B2E8F, a);
+                if (mvs.phase == MovePhase::Ready && mv_count() && mv_fits())
+                    x += button_hint(x, y, L"A", L"Move", 0x3E9A4F, a);
+                x += button_hint(x, y, L"X", L"Include / leave out", 0x2F6FD0, a);
+                x += button_hint(x, y, L"B", L"Not now", 0xB23A48, a);
+            }
         } else if (inst_open) {
             using install::Phase;
             switch (is.phase) {
@@ -4453,13 +4912,15 @@ struct LauncherUi::Impl {
             if (lib_row == 0 || lib_row == 2) {
                 x += button_hint(x, y, L"\u25C0\u25B6", L"Change", 0x4B2E8F, a);
                 x += button_hint(x, y, L"A", L"Toggle", 0x3E9A4F, a);
+            } else if (lib_row == 3) {
+                x += button_hint(x, y, L"A", L"Change", 0x3E9A4F, a);
             } else {
                 x += button_hint(x, y, L"A", L"Choose folder", 0x3E9A4F, a);
                 if (!library_install_folder().empty())
                     x += button_hint(x, y, L"X", L"Whole drive", 0x2F6FD0, a);
             }
             x += button_hint(x, y, L"B", L"Back", 0xB23A48, a);
-            right = lib_row == 2 ? L"Saved at once" : lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
+            right = lib_row == 3 ? L"Where new games are installed" : lib_row == 2 ? L"Saved at once" : lib_row == 0 ? L"The library updates at once" : L"Used the next time you open the + tile";
 #if VITOX_DS4
         } else if (page == Page::Ds4) {
             x += button_hint(x, y, L"\u25B2\u25BC", L"Select", 0x4B2E8F, a);
@@ -4560,6 +5021,7 @@ struct LauncherUi::Impl {
         gm_update(dt);
         fp_update(dt);
         fw_update(dt);
+        st_update(dt);
 
         float glow_rect[4] = { 0, 0, 0, 0 };
         // Direct2D first records into the layer below; the background is drawn by D3D11 into the back buffer first, so the
@@ -4578,11 +5040,17 @@ struct LauncherUi::Impl {
         else
             draw_settings(ca);
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        draw_footer(a * (launching ? 1 - ease_out(launch_t * 2) : 1));
+        const bool setup = fw_open || st_open || mv_open; // 0.5.0.65: the setup dialogs dim the whole screen, their buttons stay bright
+        if (!setup)
+            draw_footer(a * (launching ? 1 - ease_out(launch_t * 2) : 1));
         draw_install_modal(a);
         draw_game_menu(a);
         draw_folder_picker(a);
         draw_fw_modal(a);
+        draw_storage_modal(a);
+        draw_move_modal(a);
+        if (setup)
+            draw_footer(a);
         draw_toast(a);
         draw_edit_modal(a);
         if (launching) {
@@ -4663,6 +5131,8 @@ LauncherChoice LauncherUi::run(CoreWindow const &window, const LauncherHost &hos
         m.fw_open = true;
         m.fw_anim = 0;
         m.fw->poll(0, m.fws);
+    } else if (!m.fw_open && !m.st_open && !storage::chosen()) {
+        m.st_wait = true; // 0.5.0.65: used Vitox before this version: only the storage choice (after the first scan: it lists the drives and games)
     }
     m.start_scan();
     m.next_scan = Clock::now() + std::chrono::seconds(4);
@@ -4679,7 +5149,11 @@ LauncherChoice LauncherUi::run(CoreWindow const &window, const LauncherHost &hos
         const float dt = std::min(0.1f, std::chrono::duration<float>(now - m.last).count());
         m.last = now;
         m.take_scan(preselect);
-        if (now >= m.next_scan) {
+        if (m.st_wait && m.scanned_once) {
+            m.st_wait = false;
+            m.st_show(true, false);
+        }
+        if (now >= m.next_scan && !m.mv_busy()) {
             m.start_scan();
             m.next_scan = now + std::chrono::seconds(4);
         }

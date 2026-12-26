@@ -58,6 +58,39 @@ if (_vitox_pos EQUAL -1)
     message(FATAL_ERROR "Vitox shim: A32EmitX64 constructor no longer matches; re-check the W^X ordering fix")
 endif()
 string(REPLACE "${_vitox_old}" "${_vitox_new}" _vitox_text "${_vitox_text}")
+# 0.5.0.85: SVC / exception callbacks leave the guest's MXCSR (EmitA32CallSupervisor, EmitA32ExceptionRaised) but upstream
+# enters it again only with cycle counting on (Vita3K has it off). Two effects: guest code cannot go on after a callback that
+# does not halt, and when it does halt, the exit path stores the HOST's MXCSR as the guest's - so flush-to-zero and the
+# rounding mode were lost after every system call (and denormals are very slow on the Xbox One's CPU).
+set(_vitox_old [=[
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+        code.SwitchMxcsrOnEntry();
+    }
+}]=])
+set(_vitox_new [=[
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], code.ABI_RETURN);
+    }
+    if (!::vitox_jit_no_mxcsr_fix) // DIAGNOSTIC, false
+        code.SwitchMxcsrOnEntry(); // Vitox 0.5.0.85: always
+}]=])
+string(FIND "${_vitox_text}" "${_vitox_old}" _vitox_pos)
+if (_vitox_pos EQUAL -1)
+    message(FATAL_ERROR "Vitox shim: A32 CallSupervisor/ExceptionRaised no longer match; re-check the MXCSR fix")
+endif()
+string(REPLACE "${_vitox_old}" "${_vitox_new}" _vitox_text "${_vitox_text}")
+# 0.5.0.89 DIAGNOSTIC: tells the profiler where each translated block is (nullptr = off)
+set(_vitox_old [=[
+    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);]=])
+set(_vitox_new [=[
+    if (::vitox_jit_block_hook)
+        ::vitox_jit_block_hook(entrypoint, size, descriptor.UniqueHash(), end_location.PC());
+    const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);]=])
+string(FIND "${_vitox_text}" "${_vitox_old}" _vitox_pos)
+if (_vitox_pos EQUAL -1)
+    message(FATAL_ERROR "Vitox shim: A32EmitX64::Emit no longer matches (block hook)")
+endif()
+string(REPLACE "${_vitox_old}" "${_vitox_new}" _vitox_text "${_vitox_text}")
+string(REPLACE "namespace Dynarmic::Backend::X64 {\n\nusing namespace Xbyak::util;" "void (*vitox_jit_block_hook)(const void* entry, size_t size, unsigned long long location, unsigned end_pc) = nullptr;\nbool vitox_jit_no_mxcsr_fix = false;\nnamespace Dynarmic::Backend::X64 {\n\nusing namespace Xbyak::util;" _vitox_text "${_vitox_text}")
 file(WRITE "${_vitox_dst}.tmp" "${_vitox_text}")
 file(COPY_FILE "${_vitox_dst}.tmp" "${_vitox_dst}" ONLY_IF_DIFFERENT)
 
@@ -243,9 +276,212 @@ list(APPEND _vitox_sources "${_vitox_dst2}")
 set_property(TARGET dynarmic PROPERTY SOURCES ${_vitox_sources})
 message(STATUS "Vitox shim 2: compiling patched ${_vitox_dst2}")
 
+# ---- Vitox shim 3 (0.5.0.85 PERF) -------------------------------------------------------
+# exclusive_monitor.cpp: the kernel clears a thread's reservation after every system call; ClearProcessor took the lock that
+# all threads share each time (4 % of the busiest game thread on the Xbox One). Only the processor itself sets its
+# reservation, so when there is none there is nothing to clear.
+# emit_x64_vector_floating_point.cpp: VRECPS / VRSQRTS on a CPU without FMA (Xbox One) went through a software float routine
+# for every lane. ARMv7 defines both with a separate multiply and subtract, so SSE does it; NaN / overflow results still
+# take the software path, which knows the special cases (0 * infinity).
+function(vitox_shim3 rel)
+    set(_src "${VITOX_DYNARMIC_SOURCE}/src/dynarmic/${rel}")
+    get_filename_component(_name "${rel}" NAME)
+    set(_dst "${CMAKE_BINARY_DIR}/vitox-patched/${_name}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_src}")
+    file(READ "${_src}" _t)
+    string(REPLACE "\r\n" "\n" _t "${_t}")
+    math(EXPR _last "${ARGC} - 1")
+    foreach (i RANGE 1 ${_last} 2)
+        math(EXPR j "${i} + 1")
+        string(FIND "${_t}" "${ARGV${i}}" _pos)
+        if (_pos EQUAL -1)
+            message(FATAL_ERROR "Vitox shim 3: ${rel} no longer matches (pair ${i})")
+        endif()
+        string(REPLACE "${ARGV${i}}" "${ARGV${j}}" _t "${_t}")
+    endforeach()
+    file(WRITE "${_dst}.tmp" "${_t}")
+    file(COPY_FILE "${_dst}.tmp" "${_dst}" ONLY_IF_DIFFERENT)
+    get_target_property(_s dynarmic SOURCES)
+    list(FIND _s "${rel}" _idx)
+    if (_idx EQUAL -1)
+        message(FATAL_ERROR "Vitox shim 3: ${rel} not found in dynarmic SOURCES")
+    endif()
+    list(REMOVE_AT _s ${_idx})
+    list(APPEND _s "${_dst}")
+    set_property(TARGET dynarmic PROPERTY SOURCES ${_s})
+    message(STATUS "Vitox shim 3: compiling patched ${_dst}")
+endfunction()
+# 0.5.0.91 PERF: Vita3K's import stubs are "svc #0; mov pc, lr". Upstream takes only "bx lr" for a return: "mov pc, lr" went
+# through the slow block lookup, for every system call a game makes, and left the caller's entry on the return stack, so
+# later returns missed too. It is a return as well (interworking on ARMv7, ALUWritePC); the hint is checked before use.
+vitox_shim3(frontend/A32/translate/impl/data_processing.cpp
+[=[    const auto shifted = EmitImmShift(ir.GetRegister(m), shift, imm5, carry_in);
+    const auto result = shifted.result;
+    if (d == Reg::PC) {
+        if (S) {
+            // This is UNPREDICTABLE when in user-mode.
+            return UnpredictableInstruction();
+        }
+
+        ir.ALUWritePC(result);
+        ir.SetTerm(IR::Term::ReturnToDispatch{});
+        return false;
+    }
+
+    ir.SetRegister(d, result);
+    if (S) {
+        ir.SetCpsrNZC(ir.NZFrom(result), shifted.carry);
+    }
+
+    return true;
+}
+]=] [=[    const auto shifted = EmitImmShift(ir.GetRegister(m), shift, imm5, carry_in);
+    const auto result = shifted.result;
+    if (d == Reg::PC) {
+        if (S) {
+            // This is UNPREDICTABLE when in user-mode.
+            return UnpredictableInstruction();
+        }
+
+        ir.ALUWritePC(result);
+        if (m == Reg::R14 && shift == ShiftType::LSL && imm5 == 0)
+            ir.SetTerm(IR::Term::PopRSBHint{});  // Vitox 0.5.0.91
+        else
+            ir.SetTerm(IR::Term::ReturnToDispatch{});
+        return false;
+    }
+
+    ir.SetRegister(d, result);
+    if (S) {
+        ir.SetCpsrNZC(ir.NZFrom(result), shifted.carry);
+    }
+
+    return true;
+}
+]=])
+vitox_shim3(backend/x64/exclusive_monitor.cpp
+[=[void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
+]=] [=[void ExclusiveMonitor::ClearProcessor(size_t processor_id) {
+    if (*static_cast<const volatile VAddr*>(&exclusive_addresses[processor_id]) == INVALID_EXCLUSIVE_ADDRESS)
+        return;  // Vitox 0.5.0.85
+]=])
+vitox_shim3(backend/x64/emit_x64_vector_floating_point.cpp
+[=[            code.movaps(result, GetVectorOf<fsize, false, 0, 2>(code));
+            FCODE(mulp)(operand1, operand2);
+            FCODE(subp)(result, operand1);
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+]=] [=[            code.movaps(result, GetVectorOf<fsize, false, 0, 2>(code));
+            FCODE(mulp)(operand1, operand2);
+            FCODE(subp)(result, operand1);
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+
+        if (code.HasHostFeature(HostFeature::SSE41)) {  // Vitox 0.5.0.85
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const bool fpcr_controlled = args[2].GetImmediateU1();
+
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            const Xbyak::Xmm operand1 = ctx.reg_alloc.UseXmm(args[0]);
+            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(args[1]);
+            const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+
+            SharedLabel end = GenSharedLabel(), fallback = GenSharedLabel();
+
+            MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+                code.movaps(tmp, operand1);
+                FCODE(mulp)(tmp, operand2);
+                code.movaps(result, GetVectorOf<fsize, false, 0, 2>(code));
+                FCODE(subp)(result, tmp);
+
+                code.movaps(tmp, result);
+                FCODE(cmpunordp)(tmp, tmp);
+                code.ptest(tmp, tmp);
+                code.jnz(*fallback, code.T_NEAR);
+                code.L(*end);
+            });
+
+            ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+                code.L(*fallback);
+                code.sub(rsp, 8);
+                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                EmitThreeOpFallbackWithoutRegAlloc(code, ctx, result, operand1, operand2, fallback_fn, fpcr_controlled);
+                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                code.add(rsp, 8);
+                code.jmp(*end, code.T_NEAR);
+            });
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+]=]
+[=[            code.movaps(result, GetVectorOf<fsize, false, 0, 3>(code));
+            FCODE(mulp)(operand1, operand2);
+            FCODE(subp)(result, operand1);
+            FCODE(mulp)(result, GetVectorOf<fsize, false, -1, 1>(code));
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+]=] [=[            code.movaps(result, GetVectorOf<fsize, false, 0, 3>(code));
+            FCODE(mulp)(operand1, operand2);
+            FCODE(subp)(result, operand1);
+            FCODE(mulp)(result, GetVectorOf<fsize, false, -1, 1>(code));
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+
+        if (code.HasHostFeature(HostFeature::SSE41)) {  // Vitox 0.5.0.85
+            auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+            const bool fpcr_controlled = args[2].GetImmediateU1();
+
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm();
+            const Xbyak::Xmm operand1 = ctx.reg_alloc.UseXmm(args[0]);
+            const Xbyak::Xmm operand2 = ctx.reg_alloc.UseXmm(args[1]);
+            const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm();
+
+            SharedLabel end = GenSharedLabel(), fallback = GenSharedLabel();
+
+            MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+                code.movaps(tmp, operand1);
+                FCODE(mulp)(tmp, operand2);
+                code.movaps(result, GetVectorOf<fsize, false, 0, 3>(code));
+                FCODE(subp)(result, tmp);
+
+                // NaN, infinity or about to overflow (see the FMA version above): the software path
+                code.movaps(tmp, GetVectorOf<fsize, (fsize == 32 ? 0x7f000000 : 0x7fe0000000000000)>(code));
+                FCODE(andp)(tmp, result);
+                ICODE(pcmpeq)(tmp, GetVectorOf<fsize, (fsize == 32 ? 0x7f000000 : 0x7fe0000000000000)>(code));
+                code.ptest(tmp, tmp);
+                code.jnz(*fallback, code.T_NEAR);
+
+                FCODE(mulp)(result, GetVectorOf<fsize, false, -1, 1>(code));
+                code.L(*end);
+            });
+
+            ctx.deferred_emits.emplace_back([=, &code, &ctx] {
+                code.L(*fallback);
+                code.sub(rsp, 8);
+                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                EmitThreeOpFallbackWithoutRegAlloc(code, ctx, result, operand1, operand2, fallback_fn, fpcr_controlled);
+                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(result.getIdx()));
+                code.add(rsp, 8);
+                code.jmp(*end, code.T_NEAR);
+            });
+
+            ctx.reg_alloc.DefineValue(inst, result);
+            return;
+        }
+]=])
+
 # Candidate upstream/local integration patch; review before carrying it past M3.
 # The A64 emitter (a64_emit_x64.cpp, A64EmitX64 ctor) has the same ordering; A64 is not built here.
-set(VITOX_DYNARMIC_SHIMS "a32_emit_x64-fastmem-cb-before-prelude-complete block_of_code-lazy-wx")
+set(VITOX_DYNARMIC_SHIMS "a32_emit_x64-fastmem-cb-before-prelude-complete block_of_code-lazy-wx svc-mxcsr clear-processor-early-out sse-recip-steps")
 
 # Record exactly what the probe links, for its logs (out\dynarmic\vitox-patched\vitox_dynarmic_build.h).
 execute_process(COMMAND git -C "${VITOX_DYNARMIC_SOURCE}" rev-parse HEAD

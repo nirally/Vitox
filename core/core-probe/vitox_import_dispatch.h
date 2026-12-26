@@ -1,6 +1,7 @@
 // Vitox M3.1 - selected-NID import resolution (see vitox_import_dispatch.cpp).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 struct EmuEnvState;
@@ -14,6 +15,22 @@ struct VitoxSelectedImport {
 };
 
 const VitoxSelectedImport *vitox_resolve_selected_import(uint32_t nid);
+
+// 0.5.0.80 PERF: what a call needs to know about its NID, found with one hash lookup (a game makes up to a million import
+// calls per second: the linear search, the name lookups and the statistics lock cost more than most of the functions)
+struct VitoxImportSlot {
+    uint32_t nid = 0; // 0 = free
+    bool is_open = false;  // an sceIo / Fios open function
+    bool is_write = false; // sceIoWrite
+    uint8_t fast = 0;      // 0.5.0.85 fast import: 1 = always, 2 = when r0 is an immediate GXM context
+    const VitoxSelectedImport *sel = nullptr;
+    std::atomic<uint32_t> notes{ 0 }; // result lines logged for this NID in this session
+};
+VitoxImportSlot *vitox_import_slot(uint32_t nid); // nullptr: not in the selected set
+
+// 0.5.0.85 PERF: calls that only touch their arguments run inside the CPU emulator's SVC callback (vx_dynarmic_cpu.cpp).
+// emuenv = the running game; nullptr = off
+void vitox_fast_imports(EmuEnvState *emuenv);
 
 // The REAL LIBRARY_INIT functions of the selected modules (subset of Vita3K init_libraries()).
 void vitox_init_selected_libraries(EmuEnvState &emuenv);
